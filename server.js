@@ -17,6 +17,8 @@
  * - Reads use the `debt_details` view, which derives debtType + bnplProvider.
  */
 require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const bcrypt = require('bcryptjs');
@@ -30,27 +32,56 @@ const useSsl = String(process.env.DB_SSL || '').toLowerCase() === 'true';
 const sslCa = process.env.DB_SSL_CA
   ? process.env.DB_SSL_CA.replace(/\\n/g, '\n')
   : undefined;
+const sslConfig = useSsl
+  ? {
+      minVersion: 'TLSv1.2',
+      ...(sslCa ? { ca: sslCa } : {}),
+    }
+  : undefined;
 
-const pool = mysql.createPool({
+const dbConfig = {
   host: process.env.DB_HOST,
   port: Number(process.env.DB_PORT) || 3306,
   user: process.env.DB_USER,
   password: process.env.DB_PASSWORD,
   database: process.env.DB_NAME,
+};
+
+const pool = mysql.createPool({
+  ...dbConfig,
   waitForConnections: true,
   connectionLimit: 10,
   maxIdle: 5,
   idleTimeout: 60000,
   enableKeepAlive: true,
-  ...(useSsl
-    ? {
-        ssl: {
-          minVersion: 'TLSv1.2',
-          ...(sslCa ? { ca: sslCa } : {}),
-        },
-      }
-    : {}),
+  ...(sslConfig ? { ssl: sslConfig } : {}),
 });
+
+/**
+ * Optional first-deploy helper. When DB_AUTO_MIGRATE=true, the API creates the
+ * tables/view from database/schema.sql if they do not exist yet.
+ * Existing databases should use database/migrations/*.sql instead.
+ */
+async function applySchemaIfRequested() {
+  if (String(process.env.DB_AUTO_MIGRATE || '').toLowerCase() !== 'true') return;
+  const schemaPath = path.join(__dirname, 'database', 'schema.sql');
+  if (!fs.existsSync(schemaPath)) {
+    console.warn('DB_AUTO_MIGRATE is enabled, but database/schema.sql was not found.');
+    return;
+  }
+  const sql = fs.readFileSync(schemaPath, 'utf8');
+  const connection = await mysql.createConnection({
+    ...dbConfig,
+    multipleStatements: true,
+    ...(sslConfig ? { ssl: sslConfig } : {}),
+  });
+  try {
+    await connection.query(sql);
+    console.log('Database schema is ready.');
+  } finally {
+    await connection.end();
+  }
+}
 
 // ---------- Helpers ----------
 const isEmail = (v) => typeof v === 'string' && /^\S+@\S+\.\S+$/.test(v);
@@ -1836,9 +1867,25 @@ app.use((err, req, res, next) => {
 });
 
 const port = Number(process.env.PORT) || 3001;
-const server = app.listen(port, '0.0.0.0', () => console.log(`MyDebt API running on port ${port}`));
+let server;
+
+const start = async () => {
+  try {
+    await applySchemaIfRequested();
+  } catch (error) {
+    console.error('Database setup failed:', error);
+    process.exit(1);
+  }
+  server = app.listen(port, '0.0.0.0', () => console.log(`MyDebt API running on port ${port}`));
+};
+
+void start();
 
 const shutdown = () => {
+  if (!server) {
+    void pool.end().finally(() => process.exit(0));
+    return;
+  }
   server.close(() => pool.end().finally(() => process.exit(0)));
 };
 process.on('SIGINT', shutdown);
