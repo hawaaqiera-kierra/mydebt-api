@@ -26,7 +26,5 @@ services:
         value: mydebtsystem
       - key: DB_SSL
         value: "true"
-      - key: DB_SSL_CA
-        sync: false
       - key: DB_AUTO_MIGRATE
         value: "true"
