@@ -415,6 +415,7 @@ app.get('/api/health', async (req, res) => {
       email: EMAIL_MODE,
       emailConfigured: EMAIL_CONFIGURED,
       emailKeyValid: getBrevoCredentialStatus().ok,
+      emailKeyStatus: getBrevoCredentialStatus().status,
     });
   } catch (err) {
     console.error(err.message);
