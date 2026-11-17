@@ -27,6 +27,8 @@ const crypto = require('crypto');
 const {
   EMAIL_MODE,
   EMAIL_CONFIGURED,
+  checkBrevoCredentials,
+  getBrevoCredentialStatus,
   sendVerificationCodeEmail,
   sendPasswordResetEmail,
 } = require('./email');
@@ -34,27 +36,20 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-/** Maps Brevo failures to an actionable setup message. */
-function emailFailureMessage(error) {
-  const status = Number(error?.providerStatus || 0);
-  const code = String(error?.providerCode || '').toLowerCase();
-  const message = String(error?.message || '');
-  if (status === 401) {
-    return 'Brevo API key is invalid or expired. Update BREVO_API_KEY in Render.';
-  }
-  if (status === 403) {
-    return 'Brevo key cannot send transactional email. Check its API key permissions.';
-  }
-  if (status === 429) {
-    return 'Brevo email limit reached. Try again later.';
-  }
-  if (/sender/i.test(message) || code.includes('sender')) {
-    return 'The sender email is not verified in Brevo. Verify EMAIL_FROM in Brevo.';
-  }
-  if (status === 400) {
-    return `Brevo rejected the email request: ${message || 'check EMAIL_FROM and sender verification.'}`;
-  }
-  return 'Could not send the verification email. Please try again.';
+/**
+ * User-facing email failure. Provider details stay in server logs only.
+ */
+function emailFailureMessage(kind = 'verification') {
+  return `We could not send the ${kind} email right now. Please try again in a few minutes.`;
+}
+
+function logEmailFailure(label, error) {
+  console.error(
+    `${label}:`,
+    error?.providerStatus || '',
+    error?.providerCode || '',
+    error?.message || error
+  );
 }
 
 const useSsl = String(process.env.DB_SSL || '').toLowerCase() === 'true';
@@ -419,6 +414,7 @@ app.get('/api/health', async (req, res) => {
       database: 'connected',
       email: EMAIL_MODE,
       emailConfigured: EMAIL_CONFIGURED,
+      emailKeyValid: getBrevoCredentialStatus().ok,
     });
   } catch (err) {
     console.error(err.message);
@@ -463,9 +459,9 @@ app.post('/api/register', async (req, res) => {
         await sendVerificationCodeEmail(debtorEmail, code, 10);
       } catch (emailError) {
         pending.delete(debtorEmail);
-        console.error('Verification email failed:', emailError.message);
+        logEmailFailure('Verification email failed', emailError);
         return res.status(502).json({
-          error: emailFailureMessage(emailError),
+          error: emailFailureMessage('verification'),
           code: 'EMAIL_SEND_FAILED',
         });
       }
@@ -552,9 +548,9 @@ app.post('/api/register/resend', async (req, res) => {
       try {
         await sendVerificationCodeEmail(debtorEmail, code, 10);
       } catch (emailError) {
-        console.error('Verification email resend failed:', emailError.message);
+        logEmailFailure('Verification email resend failed', emailError);
         return res.status(502).json({
-          error: emailFailureMessage(emailError),
+          error: emailFailureMessage('verification'),
           code: 'EMAIL_SEND_FAILED',
         });
       }
@@ -639,9 +635,9 @@ app.post('/api/forgot-password', async (req, res) => {
             'UPDATE debtor SET reset_token = NULL, reset_expires = NULL, reset_attempts = 0 WHERE debtorID = ?',
             [rows[0].debtorID]
           );
-          console.error('Password reset email failed:', emailError.message);
+          logEmailFailure('Password reset email failed', emailError);
           return res.status(502).json({
-            error: emailFailureMessage(emailError),
+            error: emailFailureMessage('reset'),
             code: 'EMAIL_SEND_FAILED',
           });
         }
@@ -1958,6 +1954,9 @@ let server;
 const start = async () => {
   if (EMAIL_MODE === 'email' && !EMAIL_CONFIGURED) {
     console.warn('EMAIL_MODE=email but BREVO_API_KEY / EMAIL_FROM is missing.');
+  }
+  if (EMAIL_MODE === 'email') {
+    await checkBrevoCredentials();
   }
   try {
     await applySchemaIfRequested();

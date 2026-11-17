@@ -8,14 +8,71 @@
  * Brevo is used over HTTPS because Render may block outbound SMTP ports.
  */
 const BREVO_ENDPOINT = 'https://api.brevo.com/v3/smtp/email';
+const BREVO_ACCOUNT_ENDPOINT = 'https://api.brevo.com/v3/account';
+
+/** Trims whitespace and accidental surrounding quotes from dashboard values. */
+function cleanEnv(value) {
+  return String(value || '')
+    .trim()
+    .replace(/^['"]|['"]$/g, '')
+    .trim();
+}
+
 const EMAIL_MODE = String(process.env.EMAIL_MODE || 'local').toLowerCase() === 'email'
   ? 'email'
   : 'local';
-const EMAIL_NAME = process.env.EMAIL_NAME || 'MyDebt';
-const EMAIL_FROM = process.env.EMAIL_FROM || '';
-const BREVO_API_KEY = process.env.BREVO_API_KEY || '';
+const EMAIL_NAME = cleanEnv(process.env.EMAIL_NAME) || 'MyDebt';
+const EMAIL_FROM = cleanEnv(process.env.EMAIL_FROM);
+const BREVO_API_KEY = cleanEnv(process.env.BREVO_API_KEY);
 const EMAIL_CONFIGURED =
   EMAIL_MODE === 'local' ? true : Boolean(BREVO_API_KEY && EMAIL_FROM);
+
+let credentialStatus = {
+  checked: EMAIL_MODE !== 'email',
+  ok: EMAIL_MODE !== 'email',
+  status: EMAIL_MODE === 'email' ? 0 : 200,
+};
+
+/**
+ * One startup check so Render logs clearly say whether the API key is valid.
+ * It never logs the key itself.
+ */
+async function checkBrevoCredentials() {
+  if (EMAIL_MODE !== 'email') return credentialStatus;
+  if (!BREVO_API_KEY || !EMAIL_FROM) {
+    credentialStatus = { checked: true, ok: false, status: 0 };
+    console.error('Brevo credential check: BREVO_API_KEY or EMAIL_FROM is missing.');
+    return credentialStatus;
+  }
+
+  try {
+    const response = await fetch(BREVO_ACCOUNT_ENDPOINT, {
+      headers: { accept: 'application/json', 'api-key': BREVO_API_KEY },
+    });
+    const detail = await response.text().catch(() => '');
+    credentialStatus = {
+      checked: true,
+      ok: response.ok,
+      status: response.status,
+    };
+    if (!response.ok) {
+      console.error(
+        `Brevo credential check failed (${response.status}): ${detail.slice(0, 300)}`
+      );
+    } else {
+      console.log('Brevo credential check: API key accepted.');
+    }
+    return credentialStatus;
+  } catch (error) {
+    credentialStatus = { checked: true, ok: false, status: 0 };
+    console.error('Brevo credential check failed:', error.message);
+    return credentialStatus;
+  }
+}
+
+function getBrevoCredentialStatus() {
+  return credentialStatus;
+}
 
 function htmlEscape(value) {
   return String(value)
@@ -120,6 +177,8 @@ async function sendPasswordResetEmail(to, code, expiresMinutes = 30) {
 module.exports = {
   EMAIL_MODE,
   EMAIL_CONFIGURED,
+  checkBrevoCredentials,
+  getBrevoCredentialStatus,
   sendVerificationCodeEmail,
   sendPasswordResetEmail,
 };
