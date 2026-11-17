@@ -34,6 +34,29 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
+/** Maps Brevo failures to an actionable setup message. */
+function emailFailureMessage(error) {
+  const status = Number(error?.providerStatus || 0);
+  const code = String(error?.providerCode || '').toLowerCase();
+  const message = String(error?.message || '');
+  if (status === 401) {
+    return 'Brevo API key is invalid or expired. Update BREVO_API_KEY in Render.';
+  }
+  if (status === 403) {
+    return 'Brevo key cannot send transactional email. Check its API key permissions.';
+  }
+  if (status === 429) {
+    return 'Brevo email limit reached. Try again later.';
+  }
+  if (/sender/i.test(message) || code.includes('sender')) {
+    return 'The sender email is not verified in Brevo. Verify EMAIL_FROM in Brevo.';
+  }
+  if (status === 400) {
+    return `Brevo rejected the email request: ${message || 'check EMAIL_FROM and sender verification.'}`;
+  }
+  return 'Could not send the verification email. Please try again.';
+}
+
 const useSsl = String(process.env.DB_SSL || '').toLowerCase() === 'true';
 const sslCa = process.env.DB_SSL_CA
   ? process.env.DB_SSL_CA.replace(/\\n/g, '\n')
@@ -442,7 +465,8 @@ app.post('/api/register', async (req, res) => {
         pending.delete(debtorEmail);
         console.error('Verification email failed:', emailError.message);
         return res.status(502).json({
-          error: 'Could not send the verification email. Please try again.',
+          error: emailFailureMessage(emailError),
+          code: 'EMAIL_SEND_FAILED',
         });
       }
       return res.json({ ok: true, delivery: 'email' });
@@ -530,7 +554,8 @@ app.post('/api/register/resend', async (req, res) => {
       } catch (emailError) {
         console.error('Verification email resend failed:', emailError.message);
         return res.status(502).json({
-          error: 'Could not send the verification email. Please try again.',
+          error: emailFailureMessage(emailError),
+          code: 'EMAIL_SEND_FAILED',
         });
       }
     } else {
@@ -616,7 +641,8 @@ app.post('/api/forgot-password', async (req, res) => {
           );
           console.error('Password reset email failed:', emailError.message);
           return res.status(502).json({
-            error: 'Could not send the reset email. Please try again.',
+            error: emailFailureMessage(emailError),
+            code: 'EMAIL_SEND_FAILED',
           });
         }
       } else {

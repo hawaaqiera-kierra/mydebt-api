@@ -84,8 +84,22 @@ async function sendViaBrevo({ to, subject, htmlContent, textContent }) {
     });
     if (!response.ok) {
       const detail = await response.text().catch(() => '');
-      console.error(`Brevo email failed (${response.status}): ${detail.slice(0, 300)}`);
-      throw new Error('Could not send the email. Please try again.');
+      let providerCode = '';
+      let providerMessage = '';
+      try {
+        const parsed = JSON.parse(detail);
+        providerCode = String(parsed.code || '');
+        providerMessage = String(parsed.message || '');
+      } catch {
+        providerMessage = detail.slice(0, 300);
+      }
+      console.error(
+        `Brevo email failed (${response.status}) ${providerCode}: ${providerMessage}`
+      );
+      const error = new Error(providerMessage || 'Could not send the email.');
+      error.providerStatus = response.status;
+      error.providerCode = providerCode;
+      throw error;
     }
     return { skipped: false };
   } finally {
