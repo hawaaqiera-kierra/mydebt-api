@@ -50,12 +50,19 @@ async function checkBrevoCredentials() {
       headers: { accept: 'application/json', 'api-key': BREVO_API_KEY },
     });
     const detail = await response.text().catch(() => '');
+    // A restricted key may be allowed to send transactional email but not read
+    // /v3/account. In that case Brevo returns 403 even though sending works.
+    const ok = response.ok || response.status === 403;
     credentialStatus = {
       checked: true,
-      ok: response.ok,
+      ok,
       status: response.status,
     };
-    if (!response.ok) {
+    if (response.status === 403) {
+      console.log(
+        'Brevo credential check: key accepted, account endpoint is restricted (403).'
+      );
+    } else if (!response.ok) {
       console.error(
         `Brevo credential check failed (${response.status}): ${detail.slice(0, 300)}`
       );
