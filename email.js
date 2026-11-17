@@ -1,0 +1,111 @@
+/**
+ * Email delivery for verification and password-reset codes.
+ *
+ * EMAIL_MODE:
+ * - "local"  -> no email; the API returns the code for a device notification.
+ * - "email"  -> send through Brevo; never return the code to the client.
+ *
+ * Brevo is used over HTTPS because Render may block outbound SMTP ports.
+ */
+const BREVO_ENDPOINT = 'https://api.brevo.com/v3/smtp/email';
+const EMAIL_MODE = String(process.env.EMAIL_MODE || 'local').toLowerCase() === 'email'
+  ? 'email'
+  : 'local';
+const EMAIL_NAME = process.env.EMAIL_NAME || 'MyDebt';
+const EMAIL_FROM = process.env.EMAIL_FROM || '';
+const BREVO_API_KEY = process.env.BREVO_API_KEY || '';
+const EMAIL_CONFIGURED =
+  EMAIL_MODE === 'local' ? true : Boolean(BREVO_API_KEY && EMAIL_FROM);
+
+function htmlEscape(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function emailContent(kind, code, expiresMinutes) {
+  const isReset = kind === 'reset';
+  const label = isReset ? 'password reset' : 'verification';
+  const subject = isReset ? 'MyDebt password reset code' : 'MyDebt verification code';
+  const safeCode = htmlEscape(code);
+  const textContent =
+    `Your MyDebt ${label} code is ${code}.\n\n` +
+    `It expires in ${expiresMinutes} minutes.\n` +
+    `If you did not request this, you can ignore this email.`;
+  const htmlContent = `
+    <div style="font-family:Arial,sans-serif;background:#f7f1e3;padding:28px;color:#304e21">
+      <div style="max-width:480px;margin:0 auto;background:#ffffff;border-radius:16px;padding:28px">
+        <h1 style="margin:0 0 12px;font-size:22px">MyDebt</h1>
+        <p style="margin:0 0 18px;font-size:14px;color:#5b6a4d">
+          Use this code to continue your ${label}.
+        </p>
+        <div style="font-size:34px;font-weight:700;letter-spacing:8px;text-align:center;padding:18px;background:#eef4d9;border-radius:12px">
+          ${safeCode}
+        </div>
+        <p style="margin:18px 0 0;font-size:13px;color:#5b6a4d">
+          This code expires in ${expiresMinutes} minutes.
+        </p>
+        <p style="margin:8px 0 0;font-size:12px;color:#8a9680">
+          If you did not request this email, you can ignore it.
+        </p>
+      </div>
+    </div>
+  `;
+  return { subject, textContent, htmlContent };
+}
+
+async function sendViaBrevo({ to, subject, htmlContent, textContent }) {
+  if (EMAIL_MODE !== 'email') return { skipped: true };
+  if (!BREVO_API_KEY || !EMAIL_FROM) {
+    throw new Error('Email is not configured. Set BREVO_API_KEY and EMAIL_FROM.');
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const response = await fetch(BREVO_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        accept: 'application/json',
+        'api-key': BREVO_API_KEY,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        sender: { name: EMAIL_NAME, email: EMAIL_FROM },
+        to: [{ email: to }],
+        subject,
+        htmlContent,
+        textContent,
+      }),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '');
+      console.error(`Brevo email failed (${response.status}): ${detail.slice(0, 300)}`);
+      throw new Error('Could not send the email. Please try again.');
+    }
+    return { skipped: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sendVerificationCodeEmail(to, code, expiresMinutes = 10) {
+  const content = emailContent('verification', code, expiresMinutes);
+  return sendViaBrevo({ to, ...content });
+}
+
+async function sendPasswordResetEmail(to, code, expiresMinutes = 30) {
+  const content = emailContent('reset', code, expiresMinutes);
+  return sendViaBrevo({ to, ...content });
+}
+
+module.exports = {
+  EMAIL_MODE,
+  EMAIL_CONFIGURED,
+  sendVerificationCodeEmail,
+  sendPasswordResetEmail,
+};

@@ -28,3 +28,11 @@ services:
         value: "true"
       - key: DB_AUTO_MIGRATE
         value: "true"
+      - key: EMAIL_MODE
+        value: email
+      - key: EMAIL_NAME
+        value: MyDebt
+      - key: EMAIL_FROM
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false

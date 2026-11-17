@@ -24,6 +24,12 @@ const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const mysql = require('mysql2/promise');
 const crypto = require('crypto');
+const {
+  EMAIL_MODE,
+  EMAIL_CONFIGURED,
+  sendVerificationCodeEmail,
+  sendPasswordResetEmail,
+} = require('./email');
 const app = express();
 app.use(cors());
 app.use(express.json());
@@ -385,7 +391,12 @@ setInterval(() => {
 app.get('/api/health', async (req, res) => {
   try {
     await pool.query('SELECT 1');
-    res.json({ ok: true, database: 'connected' });
+    res.json({
+      ok: true,
+      database: 'connected',
+      email: EMAIL_MODE,
+      emailConfigured: EMAIL_CONFIGURED,
+    });
   } catch (err) {
     console.error(err.message);
     res.status(500).json({ ok: false, error: 'Cannot reach MySQL. Is it started in XAMPP?' });
@@ -424,9 +435,23 @@ app.post('/api/register', async (req, res) => {
       sentAt: Date.now(),
     });
 
-    // Demo mode: no email is sent. The code is returned to the app and logged.
+    if (EMAIL_MODE === 'email') {
+      try {
+        await sendVerificationCodeEmail(debtorEmail, code, 10);
+      } catch (emailError) {
+        pending.delete(debtorEmail);
+        console.error('Verification email failed:', emailError.message);
+        return res.status(502).json({
+          error: 'Could not send the verification email. Please try again.',
+        });
+      }
+      return res.json({ ok: true, delivery: 'email' });
+    }
+
+    // Local mode: no email is sent. The code goes back to the app and is
+    // shown as a device notification / on-screen fallback.
     console.log(`[DEMO] signup code for ${debtorEmail}: ${code}`);
-    res.json({ ok: true, devCode: code });
+    res.json({ ok: true, delivery: 'device', devCode: code });
   } catch (err) {
     serverError(res, err);
   }
@@ -499,13 +524,29 @@ app.post('/api/register/resend', async (req, res) => {
     }
 
     const code = makeCode();
+    if (EMAIL_MODE === 'email') {
+      try {
+        await sendVerificationCodeEmail(debtorEmail, code, 10);
+      } catch (emailError) {
+        console.error('Verification email resend failed:', emailError.message);
+        return res.status(502).json({
+          error: 'Could not send the verification email. Please try again.',
+        });
+      }
+    } else {
+      console.log(`[DEMO] resend code for ${debtorEmail}: ${code}`);
+    }
+
     p.codeHash = sha256(code);
     p.attempts = 0;
     p.sentAt = Date.now();
     p.expiresAt = Date.now() + CODE_TTL_MS;
 
-    console.log(`[DEMO] resend code for ${debtorEmail}: ${code}`);
-    res.json({ ok: true, devCode: code });
+    res.json(
+      EMAIL_MODE === 'email'
+        ? { ok: true, delivery: 'email' }
+        : { ok: true, delivery: 'device', devCode: code }
+    );
   } catch (err) {
     serverError(res, err);
   }
@@ -564,12 +605,31 @@ app.post('/api/forgot-password', async (req, res) => {
           WHERE debtorID = ?`,
         [sha256(code), rows[0].debtorID]
       );
-      console.log(`[DEMO] reset code for ${debtorEmail}: ${code}`);
-      devCode = code;
+
+      if (EMAIL_MODE === 'email') {
+        try {
+          await sendPasswordResetEmail(debtorEmail, code, 30);
+        } catch (emailError) {
+          await pool.query(
+            'UPDATE debtor SET reset_token = NULL, reset_expires = NULL, reset_attempts = 0 WHERE debtorID = ?',
+            [rows[0].debtorID]
+          );
+          console.error('Password reset email failed:', emailError.message);
+          return res.status(502).json({
+            error: 'Could not send the reset email. Please try again.',
+          });
+        }
+      } else {
+        console.log(`[DEMO] reset code for ${debtorEmail}: ${code}`);
+        devCode = code;
+      }
     }
 
-    // Demo mode always returns the code so the app can show it.
-    res.json({ ok: true, devCode });
+    res.json(
+      EMAIL_MODE === 'email'
+        ? { ok: true, delivery: 'email' }
+        : { ok: true, delivery: 'device', devCode }
+    );
   } catch (err) {
     serverError(res, err);
   }
@@ -1870,6 +1930,9 @@ const port = Number(process.env.PORT) || 3001;
 let server;
 
 const start = async () => {
+  if (EMAIL_MODE === 'email' && !EMAIL_CONFIGURED) {
+    console.warn('EMAIL_MODE=email but BREVO_API_KEY / EMAIL_FROM is missing.');
+  }
   try {
     await applySchemaIfRequested();
   } catch (error) {
