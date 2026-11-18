@@ -1,8 +1,14 @@
 # Database files
 
 - `schema.sql` — clean schema for a fresh database.
-- `migrations/001_remove_unused_columns.sql` — applied to the existing local
-  database on 2026-11-17.
+- `migrations/001_remove_unused_columns.sql` — removed unused columns and added
+  inheritance.
+- `migrations/002_add_bnpl_late_charge.sql` — added BNPL lateCharge.
+- `migrations/003_penalty_text.sql` — made penalty human-readable.
+- `migrations/004_move_penalty_to_debts.sql` — moved penalty to `debts`.
+
+The hosted database is upgraded automatically on startup when
+`DB_AUTO_MIGRATE=true` is set on Render.
 
 ## Local database
 
@@ -27,11 +33,9 @@ Run `schema.sql` against an empty database, then start the API.
 
 ## Inheritance
 
-- `debts` contains shared debt fields.
+- `debts` contains shared debt fields, including `penalty`.
 - `debt_ptptn` contains PTPTN-only fields.
 - `debt_bnpl` contains BNPL-only fields plus the numeric `lateCharge`.
-- `debt_ptptn` contains PTPTN-only fields.
-- `debts` contains the shared `penalty` text for both PTPTN and BNPL.
 - `debt_details` is a read-only view used by the API to expose `debtType`,
   `bnplProvider`, `lateCharge` and `penalty` without storing the type/provider
   in `debts`.
