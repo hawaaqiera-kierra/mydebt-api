@@ -8,6 +8,13 @@
 - `migrations/004_move_penalty_to_debts.sql` — moved penalty to `debts`.
 - `migrations/005_remove_unused_debtor_columns.sql` — removed unused debtor
   `auth_provider` and `debtorPhoneNumber`.
+- `migrations/006_child_tables_debtid_primary_key.sql` — made `debtID` the
+  primary key of the subtype tables.
+- `migrations/007_remove_debtor_preferences.sql` — removed debtor preference
+  columns.
+- `migrations/008_add_ptptn_study_end_date.sql` — added PTPTN study end date.
+- `migrations/009_payments_pending_schedule.sql` — allows pending/overdue rows
+  to have no payment date/time and adds `scheduledDate`.
 
 The hosted database is upgraded automatically on startup when
 `DB_AUTO_MIGRATE=true` is set on Render.

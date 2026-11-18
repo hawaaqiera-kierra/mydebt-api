@@ -117,6 +117,7 @@ async function applySchemaIfRequested() {
       }
     }
     await applyPenaltyInheritanceFix(connection);
+    await applyPaymentScheduleFix(connection);
     await applyDebtorColumnCleanup(connection);
     await applySubtypePrimaryKeyFix(connection);
     console.log('Database schema is ready.');
@@ -139,6 +140,41 @@ async function applyPtptnStudyEndDate(connection) {
       'ALTER TABLE debt_ptptn ADD COLUMN studyEndDate date DEFAULT NULL AFTER studyLevel'
     );
   }
+}
+
+/**
+ * Pending/overdue payments are scheduled rows, not paid rows. Keep their
+ * payment date/time empty and use scheduledDate to identify the due month.
+ * Idempotent for existing databases.
+ */
+async function applyPaymentScheduleFix(connection) {
+  const [columns] = await connection.query(
+    `SELECT COLUMN_NAME, IS_NULLABLE
+       FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'payments'`
+  );
+  if (!columns.length) return;
+  const byName = new Map(columns.map((column) => [column.COLUMN_NAME, column]));
+
+  if (!byName.has('scheduledDate')) {
+    await connection.query(
+      'ALTER TABLE payments ADD COLUMN scheduledDate date DEFAULT NULL AFTER paymentTime'
+    );
+  }
+  const dateColumn = byName.get('paymentDate');
+  const timeColumn = byName.get('paymentTime');
+  if (dateColumn?.IS_NULLABLE === 'NO' || timeColumn?.IS_NULLABLE === 'NO') {
+    await connection.query(
+      'ALTER TABLE payments MODIFY paymentDate date NULL, MODIFY paymentTime time NULL'
+    );
+  }
+  await connection.query(
+    `UPDATE payments
+        SET scheduledDate = paymentDate, paymentDate = NULL, paymentTime = NULL
+      WHERE paymentStatus IN ('pending', 'overdue')
+        AND scheduledDate IS NULL
+        AND paymentDate IS NOT NULL`
+  );
 }
 
 /** Idempotent cleanup for unused debtor columns. */
@@ -446,7 +482,7 @@ const syncCurrentMonthPaymentStatus = async (debtorId) => {
     `UPDATE payments
         SET paymentStatus = 'overdue'
       WHERE paymentStatus = 'pending'
-        AND paymentDate < ?
+        AND scheduledDate < ?
         AND debtID IN (SELECT debtID FROM debts WHERE debtorID = ?)`,
     [formatDate(now), debtorId]
   );
@@ -473,8 +509,8 @@ const syncCurrentMonthPaymentStatus = async (debtorId) => {
       `SELECT paymentID
          FROM payments
         WHERE debtID = ?
-          AND YEAR(paymentDate) = ?
-          AND MONTH(paymentDate) = ?
+          AND YEAR(scheduledDate) = ?
+          AND MONTH(scheduledDate) = ?
           AND paymentStatus IN ('pending', 'overdue')
         LIMIT 1`,
       [debt.debtID, year, month + 1]
@@ -483,14 +519,14 @@ const syncCurrentMonthPaymentStatus = async (debtorId) => {
     if (existing.length) {
       await pool.query(
         `UPDATE payments
-            SET amount = ?, paymentDate = ?, paymentStatus = ?
+            SET amount = ?, scheduledDate = ?, paymentStatus = ?
           WHERE paymentID = ?`,
         [amount, dueDateString, paymentStatus, existing[0].paymentID]
       );
     } else {
       await pool.query(
-        `INSERT INTO payments (debtID, amount, paymentDate, paymentTime, paymentStatus)
-         VALUES (?, ?, ?, '00:00:00', ?)`,
+        `INSERT INTO payments (debtID, amount, paymentDate, paymentTime, scheduledDate, paymentStatus)
+         VALUES (?, ?, NULL, NULL, ?, ?)`,
         [debt.debtID, amount, dueDateString, paymentStatus]
       );
     }
@@ -1771,17 +1807,17 @@ app.post('/api/debts/:id/payments', async (req, res) => {
 
     // A debt can only be logged once per calendar month. Pending/overdue rows
     // are scheduled by the backend and become completed when the user pays.
-    const [existingPayment] = await connection.query(
-      `SELECT paymentID, paymentStatus
+    const [completedPayment] = await connection.query(
+      `SELECT paymentID
          FROM payments
         WHERE debtID = ?
+          AND paymentStatus = 'completed'
           AND YEAR(paymentDate) = YEAR(?)
           AND MONTH(paymentDate) = MONTH(?)
-        ORDER BY paymentStatus = 'completed' DESC
         LIMIT 1`,
       [debtId, paymentDate, paymentDate]
     );
-    if (existingPayment.length && existingPayment[0].paymentStatus === 'completed') {
+    if (completedPayment.length) {
       await connection.rollback();
       return res.status(409).json({
         error: 'A payment has already been logged for this debt this month.',
@@ -1789,20 +1825,30 @@ app.post('/api/debts/:id/payments', async (req, res) => {
       });
     }
 
+    const [scheduledPayment] = await connection.query(
+      `SELECT paymentID
+         FROM payments
+        WHERE debtID = ?
+          AND paymentStatus IN ('pending', 'overdue')
+        ORDER BY scheduledDate ASC, paymentID ASC
+        LIMIT 1`,
+      [debtId]
+    );
+
     const preview = lateChargePreview(debt, { amount, paymentDate });
     const late = preview.isLate;
     const penalty = late ? preview.lateFee : 0;
     const totalAmount = round2(amount + penalty);
 
     let paymentId;
-    if (existingPayment.length) {
+    if (scheduledPayment.length) {
       await connection.query(
         `UPDATE payments
             SET amount = ?, paymentDate = ?, paymentTime = ?, paymentStatus = 'completed'
           WHERE paymentID = ?`,
-        [totalAmount, paymentDate, paymentTime, existingPayment[0].paymentID]
+        [totalAmount, paymentDate, paymentTime, scheduledPayment[0].paymentID]
       );
-      paymentId = existingPayment[0].paymentID;
+      paymentId = scheduledPayment[0].paymentID;
     } else {
       const [result] = await connection.query(
         'INSERT INTO payments (debtID, amount, paymentDate, paymentTime, paymentStatus) VALUES (?, ?, ?, ?, ?)',
@@ -1815,7 +1861,10 @@ app.post('/api/debts/:id/payments', async (req, res) => {
     await connection.query('UPDATE debts SET remainingAmount = ?, status = ? WHERE debtID = ?', [remaining, status, debtId]);
     await connection.commit();
 
-    const [history] = await pool.query('SELECT * FROM payments WHERE debtID = ? ORDER BY paymentDate DESC, paymentID DESC', [debtId]);
+    const [history] = await pool.query(
+      'SELECT * FROM payments WHERE debtID = ? ORDER BY COALESCE(paymentDate, scheduledDate) DESC, paymentID DESC',
+      [debtId]
+    );
     const chargeRate = Math.round((Number(debt.interestRate) / 100) * 10000) / 10000;
 
     res.json({
@@ -1857,7 +1906,10 @@ app.get('/api/debts/:id/payments', async (req, res) => {
     const debtId = Number(req.params.id);
     const [rows] = await pool.query('SELECT * FROM debts WHERE debtID = ? AND debtorID = ?', [debtId, debtorId]);
     if (!rows.length) return res.status(404).json({ error: 'Debt not found.' });
-    const [history] = await pool.query('SELECT * FROM payments WHERE debtID = ? ORDER BY paymentDate DESC, paymentID DESC', [debtId]);
+    const [history] = await pool.query(
+      'SELECT * FROM payments WHERE debtID = ? ORDER BY COALESCE(paymentDate, scheduledDate) DESC, paymentID DESC',
+      [debtId]
+    );
     res.json({ history });
   } catch (err) {
     serverError(res, err);
@@ -2206,7 +2258,7 @@ app.get('/api/report', async (req, res) => {
          JOIN debts d ON d.debtID = p.debtID
         WHERE d.debtorID = ? AND d.status <> ?
           AND p.paymentStatus = 'completed'
-        ORDER BY p.paymentDate ASC, p.paymentID ASC`,
+        ORDER BY COALESCE(p.paymentDate, p.scheduledDate) ASC, p.paymentID ASC`,
       [debtorId, 'deleted']
     );
     res.json({

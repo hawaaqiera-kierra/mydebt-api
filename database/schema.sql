@@ -1,6 +1,6 @@
 -- MyDebt database schema (fresh install)
 -- Use this file when creating a new local or hosted MySQL/TiDB database.
--- Existing databases should run the migrations in database/migrations/ (006–008).
+-- Existing databases should run the migrations in database/migrations/ (006–009).
 
 CREATE TABLE IF NOT EXISTS debtor (
   debtorID int(11) NOT NULL AUTO_INCREMENT,
@@ -64,8 +64,9 @@ CREATE TABLE IF NOT EXISTS payments (
   paymentID int(11) NOT NULL AUTO_INCREMENT,
   debtID int(11) NOT NULL,
   amount decimal(12,2) NOT NULL,
-  paymentDate date NOT NULL,
-  paymentTime time NOT NULL,
+  paymentDate date NULL,
+  paymentTime time NULL,
+  scheduledDate date DEFAULT NULL,
   paymentStatus varchar(20) NOT NULL DEFAULT 'completed',
   PRIMARY KEY (paymentID),
   KEY debtID (debtID),
