@@ -2130,6 +2130,7 @@ app.get('/api/reminders', async (req, res) => {
           days,
           overdue,
           due_soon: dueSoon,
+          latePreview: lateChargePreview(d),
         };
       })
       .filter(Boolean);
