@@ -1482,35 +1482,41 @@ app.get('/api/debts', async (req, res) => {
       [debtorId, 'deleted']
     );
     const now = new Date();
-    const [currentPayments] = await pool.query(
-      `SELECT p.debtID, p.paymentStatus
+    const monthKey = (date) =>
+      `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+    const currentKey = monthKey(now);
+    const previousKey = monthKey(new Date(now.getFullYear(), now.getMonth() - 1, 1));
+    const [paymentRows] = await pool.query(
+      `SELECT p.debtID, p.paymentStatus,
+              DATE_FORMAT(COALESCE(p.paymentDate, p.scheduledDate), '%Y-%m') AS monthKey
          FROM payments p
          JOIN debts d ON d.debtID = p.debtID
         WHERE d.debtorID = ? AND d.status <> 'deleted'
-          AND (
-            (p.paymentStatus = 'completed'
-              AND YEAR(p.paymentDate) = ? AND MONTH(p.paymentDate) = ?)
-            OR
-            (p.paymentStatus IN ('pending', 'overdue')
-              AND YEAR(p.scheduledDate) = ? AND MONTH(p.scheduledDate) = ?)
-          )`,
-      [debtorId, now.getFullYear(), now.getMonth() + 1, now.getFullYear(), now.getMonth() + 1]
+          AND COALESCE(p.paymentDate, p.scheduledDate) IS NOT NULL
+          AND DATE_FORMAT(COALESCE(p.paymentDate, p.scheduledDate), '%Y-%m') IN (?, ?)`,
+      [debtorId, currentKey, previousKey]
     );
     const statusPriority = { completed: 3, overdue: 2, pending: 1 };
-    const currentStatus = new Map();
-    for (const payment of currentPayments) {
-      const previous = currentStatus.get(payment.debtID);
+    const statusByMonth = new Map();
+    for (const payment of paymentRows) {
+      const months = statusByMonth.get(payment.debtID) || {};
+      const previous = months[payment.monthKey];
       if (!previous || statusPriority[payment.paymentStatus] > statusPriority[previous]) {
-        currentStatus.set(payment.debtID, payment.paymentStatus);
+        months[payment.monthKey] = payment.paymentStatus;
       }
+      statusByMonth.set(payment.debtID, months);
     }
     res.json({
-      debts: rows.map((debt) => ({
-        ...debt,
-        currentPaymentStatus: currentStatus.get(debt.debtID) ?? null,
-        latePreview: lateChargePreview(debt),
-        freeOption: freeOptionForDebt(debt),
-      })),
+      debts: rows.map((debt) => {
+        const months = statusByMonth.get(debt.debtID) || {};
+        return {
+          ...debt,
+          currentPaymentStatus: months[currentKey] ?? null,
+          paymentStatusByMonth: months,
+          latePreview: lateChargePreview(debt),
+          freeOption: freeOptionForDebt(debt),
+        };
+      }),
     });
   } catch (err) {
     serverError(res, err);
