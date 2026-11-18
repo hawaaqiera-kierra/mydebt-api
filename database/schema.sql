@@ -1,6 +1,6 @@
 -- MyDebt database schema (fresh install)
 -- Use this file when creating a new local or hosted MySQL/TiDB database.
--- Existing databases should run the migrations in database/migrations/ (006 and 007).
+-- Existing databases should run the migrations in database/migrations/ (006–008).
 
 CREATE TABLE IF NOT EXISTS debtor (
   debtorID int(11) NOT NULL AUTO_INCREMENT,
@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS debt_ptptn (
   debtID int(11) NOT NULL,
   institutionName varchar(120) NOT NULL,
   studyLevel varchar(60) NOT NULL,
+  studyEndDate date DEFAULT NULL,
   PRIMARY KEY (debtID),
   CONSTRAINT debt_ptptn_ibfk_1 FOREIGN KEY (debtID) REFERENCES debts (debtID) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
@@ -98,7 +99,8 @@ SELECT
   bn.lateCharge,
   d.penalty,
   pt.institutionName,
-  pt.studyLevel
+  pt.studyLevel,
+  pt.studyEndDate
 FROM debts d
 LEFT JOIN debt_ptptn pt ON pt.debtID = d.debtID
 LEFT JOIN debt_bnpl bn ON bn.debtID = d.debtID;

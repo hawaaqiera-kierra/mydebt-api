@@ -100,6 +100,7 @@ async function applySchemaIfRequested() {
     ...(sslConfig ? { ssl: sslConfig } : {}),
   });
   try {
+    await applyPtptnStudyEndDate(connection);
     try {
       await connection.query(sql);
     } catch (error) {
@@ -121,6 +122,22 @@ async function applySchemaIfRequested() {
     console.log('Database schema is ready.');
   } finally {
     await connection.end();
+  }
+}
+
+/** Idempotent add of debt_ptptn.studyEndDate for existing databases. */
+async function applyPtptnStudyEndDate(connection) {
+  const [columns] = await connection.query(
+    `SELECT COLUMN_NAME
+       FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'debt_ptptn'`
+  );
+  if (!columns.length) return;
+  const exists = columns.some((column) => column.COLUMN_NAME === 'studyEndDate');
+  if (!exists) {
+    await connection.query(
+      'ALTER TABLE debt_ptptn ADD COLUMN studyEndDate date DEFAULT NULL AFTER studyLevel'
+    );
   }
 }
 
@@ -161,12 +178,13 @@ async function applyDebtorColumnCleanup(connection) {
 async function applySubtypePrimaryKeyFix(connection) {
   const specs = {
     debt_ptptn: {
-      columns: ['debtID', 'institutionName', 'studyLevel'],
+      columns: ['debtID', 'institutionName', 'studyLevel', 'studyEndDate'],
       create: (table, constraint) => `
         CREATE TABLE \`${table}\` (
           debtID int(11) NOT NULL,
           institutionName varchar(120) NOT NULL,
           studyLevel varchar(60) NOT NULL,
+          studyEndDate date DEFAULT NULL,
           PRIMARY KEY (debtID),
           CONSTRAINT \`${constraint}\` FOREIGN KEY (debtID) REFERENCES debts (debtID) ON DELETE CASCADE
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
@@ -315,7 +333,8 @@ async function applyPenaltyInheritanceFix(connection) {
       bn.bnplType AS bnplProvider,
       bn.lateCharge,
       pt.institutionName,
-      pt.studyLevel
+      pt.studyLevel,
+      pt.studyEndDate
     FROM debts d
     LEFT JOIN debt_ptptn pt ON pt.debtID = d.debtID
     LEFT JOIN debt_bnpl bn ON bn.debtID = d.debtID
@@ -483,29 +502,40 @@ const round2 = (n) => Math.round(n * 100) / 100;
 // Debt policies owned by the backend. The client never chooses the rate.
 // annualRate is a percentage per year; lateCharge is a flat late fee.
 // penalty is the human-readable consequence stored in the subtype tables.
+const PTPTN_DURATIONS = Array.from({ length: 16 }, (_, index) => (index + 5) * 12);
+const MONTHLY_DURATIONS = Array.from({ length: 48 }, (_, index) => index + 1);
+
 const DEBT_POLICIES = {
-  // PTPTN has no monetary late fee in this policy; late payment affects CCRIS.
+  // PTPTN uses the Ujrah scheme. The 12-month full-settlement ujrah waiver is
+  // derived from studyEndDate by the API; it is not stored as a debt column.
   PTPTN: {
     label: 'PTPTN',
     annualRate: 1.0,
     lateCharge: 0,
     penalty: 'CCRIS record will be affected',
+    durationOptions: PTPTN_DURATIONS,
+    freeOptionLabel: 'Full ujrah waiver if the whole loan is settled within 12 months after studies end',
   },
   SPayLater: {
     label: 'SPayLater',
     annualRate: 3.6,
     lateCharge: 10,
     penalty: 'Account will be frozen',
+    durationOptions: MONTHLY_DURATIONS,
+    freeDurations: [1],
+    freeOptionLabel: '0% for a 1-month plan',
   },
-  // RM23 flat late charge, capped at the overdue amount if that is smaller.
+  // Atome is interest-free when paid on time; late fees still apply.
   Atome: {
     label: 'Atome',
-    annualRate: 3.5,
+    annualRate: 0,
     lateCharge: 23,
     lateChargeCapOverdue: true,
     penalty: 'Account may be restricted',
+    durationOptions: [3, 6, 9, 12],
+    freeOptionLabel: 'Interest-free if paid on time',
   },
-  // 1% late charge on the overdue amount + 1.25% monthly interest on the unpaid balance.
+  // GrabPayLater is free for a 4-installment plan when paid on time.
   GrabPayLater: {
     label: 'GrabPayLater',
     annualRate: 3.8,
@@ -513,6 +543,9 @@ const DEBT_POLICIES = {
     lateFeeRate: 1,
     lateInterestRate: 1.25,
     penalty: 'Account may be restricted',
+    durationOptions: [4, 8, 12],
+    freeDurations: [4],
+    freeOptionLabel: '4 installments with no interest or fees if paid on time',
   },
 };
 const BNPL_PROVIDERS = ['SPayLater', 'Atome', 'GrabPayLater'];
@@ -524,6 +557,62 @@ const DEFAULT_POLICY = {
 const policyFor = (debtType, provider) =>
   debtType === 'PTPTN' ? DEBT_POLICIES.PTPTN : DEBT_POLICIES[provider] || null;
 const policyForDebt = (debt) => policyFor(debt.debtType, debt.bnplProvider) || DEFAULT_POLICY;
+
+const durationOptionsFor = (debtType, provider) => {
+  const policy = policyFor(debtType, provider);
+  return Array.isArray(policy?.durationOptions) ? policy.durationOptions : null;
+};
+
+const isDurationAllowed = (debtType, provider, duration) => {
+  const options = durationOptionsFor(debtType, provider);
+  return !options || options.includes(Number(duration));
+};
+
+// The rate is determined by provider and installment duration. Free-plan markers are
+// derived here and never stored as a separate database column.
+const rateForPlan = (debtType, provider, duration) => {
+  const policy = policyFor(debtType, provider);
+  if (!policy) return null;
+  if (Array.isArray(policy.freeDurations) && policy.freeDurations.includes(Number(duration))) {
+    return 0;
+  }
+  return Number(policy.annualRate);
+};
+
+const addMonths = (date, months) =>
+  new Date(date.getFullYear(), date.getMonth() + months, date.getDate());
+
+/** Derived free/waiver marker. No separate database flag is stored. */
+const freeOptionForDebt = (debt) => {
+  const policy = policyForDebt(debt);
+  if (debt.debtType === 'PTPTN') {
+    const end = parseLocalDate(debt.studyEndDate);
+    if (!end) {
+      return {
+        eligible: false,
+        deadline: null,
+        label: 'Add your study end date to check the 12-month ujrah waiver.',
+      };
+    }
+    const deadline = addMonths(end, 12);
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    return {
+      eligible: today <= deadline,
+      deadline: formatDate(deadline),
+      label: `Full ujrah waiver if the whole loan is settled by ${formatDate(deadline)}.`,
+    };
+  }
+
+  const planFree =
+    Array.isArray(policy.freeDurations) && policy.freeDurations.includes(Number(debt.installmentDuration));
+  const atomeFree = debt.bnplProvider === 'Atome';
+  return {
+    eligible: planFree || atomeFree,
+    deadline: null,
+    label: policy.freeOptionLabel || '',
+  };
+};
 
 /**
  * Stored snapshot of the BNPL policy values.
@@ -637,6 +726,13 @@ app.get('/api/health', async (req, res) => {
           AND TABLE_NAME = 'debtor'
           AND COLUMN_NAME IN ('currency', 'payoff_method', 'notify_reminders', 'notify_overdue')`
     );
+    const [ptptnColumns] = await pool.query(
+      `SELECT COLUMN_NAME
+         FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'debt_ptptn'
+          AND COLUMN_NAME = 'studyEndDate'`
+    );
     const childPrimaryKey = (table) => {
       const columns = childColumns.filter((column) => column.TABLE_NAME === table);
       if (columns.some((column) => column.COLUMN_NAME === 'id')) return 'id';
@@ -654,6 +750,7 @@ app.get('/api/health', async (req, res) => {
         debtPtptnPrimaryKey: childPrimaryKey('debt_ptptn'),
         debtBnplPrimaryKey: childPrimaryKey('debt_bnpl'),
         debtorUnusedColumns: debtorColumns.map((column) => column.COLUMN_NAME),
+        ptptnStudyEndDate: ptptnColumns.length > 0,
       },
     });
   } catch (err) {
@@ -1059,14 +1156,18 @@ app.post('/api/profile/password', async (req, res) => {
 // ---------- Debts ----------
 // Policies (interest rate + late fee) are owned by the backend.
 // The client only reads them; it never submits a rate.
-app.get('/api/debt-policies', (req, res) => {
-  const providers = BNPL_PROVIDERS.map((name) => ({ name, ...DEBT_POLICIES[name] }));
+const getDebtPoliciesHandler = (req, res) => {
+  const providers = BNPL_PROVIDERS.map((name) => ({
+    name,
+    ...DEBT_POLICIES[name],
+  }));
   res.json({
     ptptn: { name: 'PTPTN', ...DEBT_POLICIES.PTPTN },
     bnplProviders: providers,
     reminderOptions: [3, 7],
   });
-});
+};
+app.get('/api/debt-policies', getDebtPoliciesHandler);
 
 /**
  * Create a debt.
@@ -1109,6 +1210,7 @@ app.post('/api/debts', async (req, res) => {
     const notes = req.body.notes ? String(req.body.notes) : null;
     const institutionName = req.body.institutionName ? String(req.body.institutionName) : null;
     const studyLevel = req.body.studyLevel ? String(req.body.studyLevel) : null;
+    const studyEndDate = req.body.studyEndDate ? String(req.body.studyEndDate) : null;
 
     if (!name) return res.status(400).json({ error: 'Please enter a debt name.' });
     if (name.length > 100) return res.status(400).json({ error: 'Debt name must be 100 characters or fewer.' });
@@ -1117,6 +1219,14 @@ app.post('/api/debts', async (req, res) => {
     if (!Number.isInteger(dueDate) || dueDate < 1 || dueDate > 31) return res.status(400).json({ error: 'Due date must be between 1 and 31.' });
     if (!Number.isInteger(installmentDuration) || installmentDuration < 1 || installmentDuration > 600) {
       return res.status(400).json({ error: 'Duration must be between 1 and 600 months.' });
+    }
+    if (!isDurationAllowed(debtType, bnplProvider, installmentDuration)) {
+      const options = durationOptionsFor(debtType, bnplProvider) || [];
+      return res.status(400).json({
+        error: `This installment duration is not available for ${debtType === 'PTPTN' ? 'PTPTN' : bnplProvider}.`,
+        code: 'INVALID_DURATION',
+        allowedDurations: options,
+      });
     }
     if (!Number.isInteger(reminderDaysBefore) || reminderDaysBefore < 0 || reminderDaysBefore > 14) {
       return res.status(400).json({ error: 'Reminder days must be between 0 and 14.' });
@@ -1137,6 +1247,9 @@ app.post('/api/debts', async (req, res) => {
     if (debtType === 'PTPTN') {
       if (!institutionName) return res.status(400).json({ error: 'Please enter the institution name for PTPTN.' });
       if (!studyLevel) return res.status(400).json({ error: 'Please enter the study level for PTPTN.' });
+      if (!studyEndDate || !isDateString(studyEndDate)) {
+        return res.status(400).json({ error: 'Please enter a valid PTPTN study end date.' });
+      }
       if (institutionName.length > 120) return res.status(400).json({ error: 'Institution name must be 120 characters or fewer.' });
       if (studyLevel.length > 60) return res.status(400).json({ error: 'Study level must be 60 characters or fewer.' });
     }
@@ -1144,7 +1257,7 @@ app.post('/api/debts', async (req, res) => {
 
     const policy = policyFor(debtType, bnplProvider);
     if (!policy) return res.status(400).json({ error: 'No policy is configured for this debt type.' });
-    const interestRate = policy.annualRate;
+    const interestRate = rateForPlan(debtType, bnplProvider, installmentDuration);
 
     // If the client leaves the monthly payment blank, the backend calculates
     // it from the principal, duration and provider interest rate.
@@ -1203,13 +1316,18 @@ app.post('/api/debts', async (req, res) => {
       );
     } else {
       await connection.query(
-        'INSERT INTO debt_ptptn (debtID, institutionName, studyLevel) VALUES (?, ?, ?)',
-        [debtId, institutionName, studyLevel]
+        'INSERT INTO debt_ptptn (debtID, institutionName, studyLevel, studyEndDate) VALUES (?, ?, ?, ?)',
+        [debtId, institutionName, studyLevel, studyEndDate]
       );
     }
     await connection.commit();
     const [rows] = await pool.query('SELECT * FROM debt_details WHERE debtID = ?', [debtId]);
-    res.status(201).json({ debt: rows[0], elapsedInstallments, deductedAmount });
+    const debt = rows[0];
+    res.status(201).json({
+      debt: { ...debt, freeOption: freeOptionForDebt(debt) },
+      elapsedInstallments,
+      deductedAmount,
+    });
   } catch (err) {
     await connection.rollback().catch(() => {});
     serverError(res, err);
@@ -1227,7 +1345,11 @@ app.get('/api/debts', async (req, res) => {
       [debtorId, 'deleted']
     );
     res.json({
-      debts: rows.map((debt) => ({ ...debt, latePreview: lateChargePreview(debt) })),
+      debts: rows.map((debt) => ({
+        ...debt,
+        latePreview: lateChargePreview(debt),
+        freeOption: freeOptionForDebt(debt),
+      })),
     });
   } catch (err) {
     serverError(res, err);
@@ -1244,7 +1366,13 @@ app.get('/api/debts/:id', async (req, res) => {
     );
     if (!rows.length) return res.status(404).json({ error: 'Debt not found.' });
     const debt = rows[0];
-    res.json({ debt: { ...debt, latePreview: lateChargePreview(debt) } });
+    res.json({
+      debt: {
+        ...debt,
+        latePreview: lateChargePreview(debt),
+        freeOption: freeOptionForDebt(debt),
+      },
+    });
   } catch (err) {
     serverError(res, err);
   }
@@ -1271,6 +1399,10 @@ const updateDebt = async (req, res) => {
     const sets = [];
     const vals = [];
     const provided = (key) => req.body[key] !== undefined && req.body[key] !== null && req.body[key] !== '';
+    const bodyStudyEndDate = provided('studyEndDate') ? String(req.body.studyEndDate) : null;
+    if (bodyStudyEndDate && !isDateString(bodyStudyEndDate)) {
+      return res.status(400).json({ error: 'Study end date must be a valid date (YYYY-MM-DD).' });
+    }
 
     // The type is derived from the subtype tables; it is never stored in debts.
     let debtType = current.debtType;
@@ -1336,6 +1468,13 @@ const updateDebt = async (req, res) => {
       if (!Number.isInteger(months) || months < 1 || months > 600) {
         return res.status(400).json({ error: 'Duration must be between 1 and 600 months.' });
       }
+      const provider = provided('bnplType') ? String(req.body.bnplType) : current.bnplProvider;
+      if (!isDurationAllowed(debtType, provider, months)) {
+        return res.status(400).json({
+          error: `This installment duration is not available for ${debtType === 'PTPTN' ? 'PTPTN' : provider}.`,
+          code: 'INVALID_DURATION',
+        });
+      }
       sets.push('installmentDuration = ?');
       vals.push(months);
     }
@@ -1365,33 +1504,51 @@ const updateDebt = async (req, res) => {
       const studyLevel = provided('studyLevel')
         ? String(req.body.studyLevel).trim()
         : existing[0]?.studyLevel || '';
+      const studyEndDate = bodyStudyEndDate || existing[0]?.studyEndDate || null;
       if (!institutionName) return res.status(400).json({ error: 'Please enter the institution name for PTPTN.' });
       if (!studyLevel) return res.status(400).json({ error: 'Please enter the study level for PTPTN.' });
+      if (!studyEndDate) {
+        return res.status(400).json({ error: 'Please enter a valid PTPTN study end date.' });
+      }
       if (institutionName.length > 120) return res.status(400).json({ error: 'Institution name must be 120 characters or fewer.' });
       if (studyLevel.length > 60) return res.status(400).json({ error: 'Study level must be 60 characters or fewer.' });
-      subtype = { type: 'PTPTN', institutionName, studyLevel };
+      subtype = { type: 'PTPTN', institutionName, studyLevel, studyEndDate };
     }
 
-    // The backend owns the rate; recompute it whenever the type/provider changes.
+    const effectivePrincipal = provided('principalAmount') ? toAmount(req.body.principalAmount) : Number(current.principalAmount);
+    let effectiveMonthly = provided('monthlyInstallment') ? toAmount(req.body.monthlyInstallment) : Number(current.monthlyInstallment);
+    const effectiveDuration = provided('installmentDuration')
+      ? Number(req.body.installmentDuration)
+      : Number(current.installmentDuration);
+
     const policy = subtype.type === 'BNPL'
       ? policyFor('BNPL', subtype.provider)
       : DEBT_POLICIES.PTPTN;
     if (!policy) return res.status(400).json({ error: 'No policy is configured for this debt type.' });
+    if (!isDurationAllowed(subtype.type, subtype.type === 'BNPL' ? subtype.provider : null, effectiveDuration)) {
+      return res.status(400).json({
+        error: `This installment duration is not available for ${subtype.type === 'PTPTN' ? 'PTPTN' : subtype.provider}.`,
+        code: 'INVALID_DURATION',
+      });
+    }
+    const planRate = rateForPlan(
+      subtype.type,
+      subtype.type === 'BNPL' ? subtype.provider : null,
+      effectiveDuration
+    );
+    if (planRate === null) return res.status(400).json({ error: 'No policy is configured for this debt type.' });
     sets.push('interestRate = ?');
-    vals.push(policy.annualRate);
+    vals.push(planRate);
     sets.push('penalty = ?');
     vals.push(policy.penalty || '');
 
-    const effectivePrincipal = provided('principalAmount') ? toAmount(req.body.principalAmount) : Number(current.principalAmount);
-    let effectiveMonthly = provided('monthlyInstallment') ? toAmount(req.body.monthlyInstallment) : Number(current.monthlyInstallment);
-    const effectiveDuration = provided('installmentDuration') ? Number(req.body.installmentDuration) : Number(current.installmentDuration);
     if (!provided('monthlyInstallment') && (provided('principalAmount') || provided('installmentDuration'))) {
-      const totalWithInterest = effectivePrincipal * (1 + (policy.annualRate / 100) * (effectiveDuration / 12));
+      const totalWithInterest = effectivePrincipal * (1 + (planRate / 100) * (effectiveDuration / 12));
       effectiveMonthly = round2(totalWithInterest / effectiveDuration);
       sets.push('monthlyInstallment = ?');
       vals.push(effectiveMonthly);
     }
-    const numbersError = debtNumbersError(effectivePrincipal, effectiveMonthly, effectiveDuration, policy.annualRate);
+    const numbersError = debtNumbersError(effectivePrincipal, effectiveMonthly, effectiveDuration, planRate);
     if (numbersError) {
       return res.status(400).json({ error: numbersError, code: 'INVALID_DEBT_NUMBERS' });
     }
@@ -1420,13 +1577,13 @@ const updateDebt = async (req, res) => {
       const [ptptnRows] = await connection.query('SELECT debtID FROM debt_ptptn WHERE debtID = ? LIMIT 1', [debtId]);
       if (ptptnRows.length) {
         await connection.query(
-          'UPDATE debt_ptptn SET institutionName = ?, studyLevel = ? WHERE debtID = ?',
-          [subtype.institutionName, subtype.studyLevel, debtId]
+          'UPDATE debt_ptptn SET institutionName = ?, studyLevel = ?, studyEndDate = ? WHERE debtID = ?',
+          [subtype.institutionName, subtype.studyLevel, subtype.studyEndDate, debtId]
         );
       } else {
         await connection.query(
-          'INSERT INTO debt_ptptn (debtID, institutionName, studyLevel) VALUES (?, ?, ?)',
-          [debtId, subtype.institutionName, subtype.studyLevel]
+          'INSERT INTO debt_ptptn (debtID, institutionName, studyLevel, studyEndDate) VALUES (?, ?, ?, ?)',
+          [debtId, subtype.institutionName, subtype.studyLevel, subtype.studyEndDate]
         );
       }
     }
@@ -1436,7 +1593,13 @@ const updateDebt = async (req, res) => {
 
     const [updated] = await pool.query('SELECT * FROM debt_details WHERE debtID = ?', [debtId]);
     const debt = updated[0];
-    res.json({ debt: { ...debt, latePreview: lateChargePreview(debt) } });
+    res.json({
+      debt: {
+        ...debt,
+        latePreview: lateChargePreview(debt),
+        freeOption: freeOptionForDebt(debt),
+      },
+    });
   } catch (err) {
     await connection.rollback().catch(() => {});
     serverError(res, err);
@@ -1980,12 +2143,19 @@ app.get('/api/calculator', async (req, res) => {
     if (!Number.isInteger(months) || months < 1 || months > 600) {
       return res.status(400).json({ error: 'Duration must be between 1 and 600 months.' });
     }
+    if (!isDurationAllowed(debtType, bnplProvider, months)) {
+      return res.status(400).json({
+        error: `This installment duration is not available for ${debtType === 'PTPTN' ? 'PTPTN' : bnplProvider}.`,
+        code: 'INVALID_DURATION',
+      });
+    }
     const policy = policyFor(debtType, bnplProvider);
     if (!policy) return res.status(400).json({ error: 'No policy is configured for this debt type.' });
+    const planRate = rateForPlan(debtType, bnplProvider, months);
 
     let newInst = rawMonthly;
     if (newInst === null) {
-      const totalWithInterest = principalAmount * (1 + (policy.annualRate / 100) * (months / 12));
+      const totalWithInterest = principalAmount * (1 + (planRate / 100) * (months / 12));
       newInst = round2(totalWithInterest / months);
     }
     if (!Number.isFinite(newInst) || newInst <= 0) {
