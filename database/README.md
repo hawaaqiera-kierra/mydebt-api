@@ -29,9 +29,9 @@ Run `schema.sql` against an empty database, then start the API.
 
 - `debts` contains shared debt fields.
 - `debt_ptptn` contains PTPTN-only fields.
-- `debt_bnpl` contains BNPL-only fields plus the backend policy snapshot
-  `lateCharge` (numeric) and `penalty` (text).
-- `debt_ptptn` contains PTPTN-only fields plus a `penalty` text value.
+- `debt_bnpl` contains BNPL-only fields plus the numeric `lateCharge`.
+- `debt_ptptn` contains PTPTN-only fields.
+- `debts` contains the shared `penalty` text for both PTPTN and BNPL.
 - `debt_details` is a read-only view used by the API to expose `debtType`,
   `bnplProvider`, `lateCharge` and `penalty` without storing the type/provider
   in `debts`.

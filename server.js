@@ -100,11 +100,105 @@ async function applySchemaIfRequested() {
     ...(sslConfig ? { ssl: sslConfig } : {}),
   });
   try {
-    await connection.query(sql);
+    try {
+      await connection.query(sql);
+    } catch (error) {
+      // Old databases do not have debts.penalty yet, so the schema's view can
+      // fail on the first run. Move the column, then retry the idempotent schema.
+      if (
+        error.code === 'ER_BAD_FIELD_ERROR' &&
+        /d\.penalty/i.test(`${error.sqlMessage || ''} ${error.sql || ''}`)
+      ) {
+        await applyPenaltyInheritanceFix(connection);
+        await connection.query(sql);
+      } else {
+        throw error;
+      }
+    }
+    await applyPenaltyInheritanceFix(connection);
     console.log('Database schema is ready.');
   } finally {
     await connection.end();
   }
+}
+
+/**
+ * Idempotent fix for moving `penalty` from the subtype tables to `debts`.
+ * This lets Render upgrade the existing hosted TiDB database once, without
+ * needing a manual SQL editor step.
+ */
+async function applyPenaltyInheritanceFix(connection) {
+  const [columns] = await connection.query(
+    `SELECT TABLE_NAME, COLUMN_NAME
+       FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'penalty'`
+  );
+  const has = (table) => columns.some((column) => column.TABLE_NAME === table);
+  const hasDebtsPenalty = has('debts');
+  const hasPtptnPenalty = has('debt_ptptn');
+  const hasBnplPenalty = has('debt_bnpl');
+
+  if (!hasDebtsPenalty) {
+    await connection.query(
+      "ALTER TABLE debts ADD COLUMN penalty VARCHAR(255) NOT NULL DEFAULT '' AFTER status"
+    );
+  }
+
+  if (hasPtptnPenalty || hasBnplPenalty) {
+    const sources = [];
+    if (hasPtptnPenalty) {
+      sources.push(
+        "(SELECT NULLIF(pt.penalty, '') FROM debt_ptptn pt WHERE pt.debtID = d.debtID LIMIT 1)"
+      );
+    }
+    if (hasBnplPenalty) {
+      sources.push(
+        "(SELECT NULLIF(bn.penalty, '') FROM debt_bnpl bn WHERE bn.debtID = d.debtID LIMIT 1)"
+      );
+    }
+    await connection.query(
+      `UPDATE debts d
+          SET d.penalty = COALESCE(${sources.join(', ')}, d.penalty, '')`
+    );
+    if (hasPtptnPenalty) {
+      await connection.query('ALTER TABLE debt_ptptn DROP COLUMN penalty');
+    }
+    if (hasBnplPenalty) {
+      await connection.query('ALTER TABLE debt_bnpl DROP COLUMN penalty');
+    }
+  }
+
+  await connection.query(`
+    CREATE OR REPLACE VIEW debt_details AS
+    SELECT
+      d.debtID,
+      d.debtorID,
+      d.debtName,
+      CASE
+        WHEN pt.debtID IS NOT NULL THEN 'PTPTN'
+        WHEN bn.debtID IS NOT NULL THEN 'BNPL'
+        ELSE NULL
+      END AS debtType,
+      d.principalAmount,
+      d.remainingAmount,
+      d.interestRate,
+      d.monthlyInstallment,
+      d.startDate,
+      d.dueDate,
+      d.reminderDaysBefore,
+      d.installmentDuration,
+      d.notes,
+      d.status,
+      d.penalty,
+      d.created_at,
+      bn.bnplType AS bnplProvider,
+      bn.lateCharge,
+      pt.institutionName,
+      pt.studyLevel
+    FROM debts d
+    LEFT JOIN debt_ptptn pt ON pt.debtID = d.debtID
+    LEFT JOIN debt_bnpl bn ON bn.debtID = d.debtID
+  `);
 }
 
 // ---------- Helpers ----------
@@ -1015,21 +1109,21 @@ app.post('/api/debts', async (req, res) => {
     await connection.beginTransaction();
     // debtType and bnplProvider live in the subtype tables, not in debts.
     const [result] = await connection.query(
-      `INSERT INTO debts (debtorID, debtName, principalAmount, remainingAmount, interestRate, monthlyInstallment, startDate, dueDate, reminderDaysBefore, installmentDuration, notes, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
-      [debtorId, name, principalAmount, remainingAmount, interestRate, monthlyInstallment, startDate, dueDate, reminderDaysBefore, installmentDuration, notes]
+      `INSERT INTO debts (debtorID, debtName, principalAmount, remainingAmount, interestRate, monthlyInstallment, startDate, dueDate, reminderDaysBefore, installmentDuration, notes, status, penalty)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+      [debtorId, name, principalAmount, remainingAmount, interestRate, monthlyInstallment, startDate, dueDate, reminderDaysBefore, installmentDuration, notes, policy.penalty || '']
     );
     const debtId = result.insertId;
     if (debtType === 'BNPL') {
       const lateValues = bnplPolicyValues(bnplProvider);
       await connection.query(
-        'INSERT INTO debt_bnpl (debtID, bnplType, lateCharge, penalty) VALUES (?, ?, ?, ?)',
-        [debtId, bnplProvider, lateValues.lateCharge, lateValues.penalty]
+        'INSERT INTO debt_bnpl (debtID, bnplType, lateCharge) VALUES (?, ?, ?)',
+        [debtId, bnplProvider, lateValues.lateCharge]
       );
     } else {
       await connection.query(
-        'INSERT INTO debt_ptptn (debtID, institutionName, studyLevel, penalty) VALUES (?, ?, ?, ?)',
-        [debtId, institutionName, studyLevel, DEBT_POLICIES.PTPTN.penalty]
+        'INSERT INTO debt_ptptn (debtID, institutionName, studyLevel) VALUES (?, ?, ?)',
+        [debtId, institutionName, studyLevel]
       );
     }
     await connection.commit();
@@ -1177,7 +1271,11 @@ const updateDebt = async (req, res) => {
     if (debtType === 'BNPL') {
       const provider = provided('bnplType') ? String(req.body.bnplType) : current.bnplProvider || 'SPayLater';
       if (!isValidProvider(provider)) return res.status(400).json({ error: 'Please choose a valid BNPL provider.' });
-      subtype = { type: 'BNPL', provider, ...bnplPolicyValues(provider) };
+      subtype = {
+        type: 'BNPL',
+        provider,
+        lateCharge: bnplPolicyValues(provider).lateCharge,
+      };
     } else {
       const [existing] = await connection.query('SELECT * FROM debt_ptptn WHERE debtID = ? LIMIT 1', [debtId]);
       const institutionName = provided('institutionName')
@@ -1190,7 +1288,7 @@ const updateDebt = async (req, res) => {
       if (!studyLevel) return res.status(400).json({ error: 'Please enter the study level for PTPTN.' });
       if (institutionName.length > 120) return res.status(400).json({ error: 'Institution name must be 120 characters or fewer.' });
       if (studyLevel.length > 60) return res.status(400).json({ error: 'Study level must be 60 characters or fewer.' });
-      subtype = { type: 'PTPTN', institutionName, studyLevel, penalty: DEBT_POLICIES.PTPTN.penalty };
+      subtype = { type: 'PTPTN', institutionName, studyLevel };
     }
 
     // The backend owns the rate; recompute it whenever the type/provider changes.
@@ -1200,6 +1298,8 @@ const updateDebt = async (req, res) => {
     if (!policy) return res.status(400).json({ error: 'No policy is configured for this debt type.' });
     sets.push('interestRate = ?');
     vals.push(policy.annualRate);
+    sets.push('penalty = ?');
+    vals.push(policy.penalty || '');
 
     const effectivePrincipal = provided('principalAmount') ? toAmount(req.body.principalAmount) : Number(current.principalAmount);
     let effectiveMonthly = provided('monthlyInstallment') ? toAmount(req.body.monthlyInstallment) : Number(current.monthlyInstallment);
@@ -1225,13 +1325,13 @@ const updateDebt = async (req, res) => {
       const [bnplRows] = await connection.query('SELECT id FROM debt_bnpl WHERE debtID = ? LIMIT 1', [debtId]);
       if (bnplRows.length) {
         await connection.query(
-          'UPDATE debt_bnpl SET bnplType = ?, lateCharge = ?, penalty = ? WHERE debtID = ?',
-          [subtype.provider, subtype.lateCharge, subtype.penalty, debtId]
+          'UPDATE debt_bnpl SET bnplType = ?, lateCharge = ? WHERE debtID = ?',
+          [subtype.provider, subtype.lateCharge, debtId]
         );
       } else {
         await connection.query(
-          'INSERT INTO debt_bnpl (debtID, bnplType, lateCharge, penalty) VALUES (?, ?, ?, ?)',
-          [debtId, subtype.provider, subtype.lateCharge, subtype.penalty]
+          'INSERT INTO debt_bnpl (debtID, bnplType, lateCharge) VALUES (?, ?, ?)',
+          [debtId, subtype.provider, subtype.lateCharge]
         );
       }
     } else {
@@ -1239,13 +1339,13 @@ const updateDebt = async (req, res) => {
       const [ptptnRows] = await connection.query('SELECT id FROM debt_ptptn WHERE debtID = ? LIMIT 1', [debtId]);
       if (ptptnRows.length) {
         await connection.query(
-          'UPDATE debt_ptptn SET institutionName = ?, studyLevel = ?, penalty = ? WHERE debtID = ?',
-          [subtype.institutionName, subtype.studyLevel, subtype.penalty, debtId]
+          'UPDATE debt_ptptn SET institutionName = ?, studyLevel = ? WHERE debtID = ?',
+          [subtype.institutionName, subtype.studyLevel, debtId]
         );
       } else {
         await connection.query(
-          'INSERT INTO debt_ptptn (debtID, institutionName, studyLevel, penalty) VALUES (?, ?, ?, ?)',
-          [debtId, subtype.institutionName, subtype.studyLevel, subtype.penalty]
+          'INSERT INTO debt_ptptn (debtID, institutionName, studyLevel) VALUES (?, ?, ?)',
+          [debtId, subtype.institutionName, subtype.studyLevel]
         );
       }
     }

@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS debts (
   installmentDuration int(11) NOT NULL,
   notes varchar(255) DEFAULT NULL,
   status enum('active','paid','deleted') NOT NULL DEFAULT 'active',
+  penalty varchar(255) NOT NULL DEFAULT '',
   created_at timestamp NOT NULL DEFAULT current_timestamp(),
   PRIMARY KEY (debtID),
   KEY debtorID (debtorID),
@@ -49,7 +50,6 @@ CREATE TABLE IF NOT EXISTS debt_ptptn (
   debtID int(11) NOT NULL,
   institutionName varchar(120) NOT NULL,
   studyLevel varchar(60) NOT NULL,
-  penalty varchar(255) NOT NULL DEFAULT '',
   PRIMARY KEY (id),
   UNIQUE KEY uq_debt_ptptn_debt (debtID),
   CONSTRAINT debt_ptptn_ibfk_1 FOREIGN KEY (debtID) REFERENCES debts (debtID) ON DELETE CASCADE
@@ -61,7 +61,6 @@ CREATE TABLE IF NOT EXISTS debt_bnpl (
   debtID int(11) NOT NULL,
   bnplType varchar(60) NOT NULL,
   lateCharge decimal(12,2) NOT NULL DEFAULT 0.00,
-  penalty varchar(255) NOT NULL DEFAULT '',
   PRIMARY KEY (id),
   UNIQUE KEY uq_debt_bnpl_debt (debtID),
   CONSTRAINT debt_bnpl_ibfk_1 FOREIGN KEY (debtID) REFERENCES debts (debtID) ON DELETE CASCADE
@@ -104,7 +103,7 @@ SELECT
   d.created_at,
   bn.bnplType AS bnplProvider,
   bn.lateCharge,
-  COALESCE(bn.penalty, pt.penalty) AS penalty,
+  d.penalty,
   pt.institutionName,
   pt.studyLevel
 FROM debts d
