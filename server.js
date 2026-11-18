@@ -1487,7 +1487,7 @@ app.get('/api/debts', async (req, res) => {
     const currentKey = monthKey(now);
     const previousKey = monthKey(new Date(now.getFullYear(), now.getMonth() - 1, 1));
     const [paymentRows] = await pool.query(
-      `SELECT p.debtID, p.paymentStatus,
+      `SELECT p.debtID, p.paymentStatus, p.paymentDate,
               DATE_FORMAT(COALESCE(p.paymentDate, p.scheduledDate), '%Y-%m') AS monthKey
          FROM payments p
          JOIN debts d ON d.debtID = p.debtID
@@ -1498,6 +1498,7 @@ app.get('/api/debts', async (req, res) => {
     );
     const statusPriority = { completed: 3, overdue: 2, pending: 1 };
     const statusByMonth = new Map();
+    const paymentDatesByMonth = new Map();
     for (const payment of paymentRows) {
       const months = statusByMonth.get(payment.debtID) || {};
       const previous = months[payment.monthKey];
@@ -1505,6 +1506,11 @@ app.get('/api/debts', async (req, res) => {
         months[payment.monthKey] = payment.paymentStatus;
       }
       statusByMonth.set(payment.debtID, months);
+      if (payment.paymentStatus === 'completed' && payment.paymentDate) {
+        const dates = paymentDatesByMonth.get(payment.debtID) || {};
+        dates[payment.monthKey] = payment.paymentDate;
+        paymentDatesByMonth.set(payment.debtID, dates);
+      }
     }
     res.json({
       debts: rows.map((debt) => {
@@ -1513,6 +1519,7 @@ app.get('/api/debts', async (req, res) => {
           ...debt,
           currentPaymentStatus: months[currentKey] ?? null,
           paymentStatusByMonth: months,
+          paymentDatesByMonth: paymentDatesByMonth.get(debt.debtID) || {},
           latePreview: lateChargePreview(debt),
           freeOption: freeOptionForDebt(debt),
         };
