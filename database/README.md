@@ -6,6 +6,8 @@
 - `migrations/002_add_bnpl_late_charge.sql` — added BNPL lateCharge.
 - `migrations/003_penalty_text.sql` — made penalty human-readable.
 - `migrations/004_move_penalty_to_debts.sql` — moved penalty to `debts`.
+- `migrations/005_remove_unused_debtor_columns.sql` — removed unused debtor
+  `auth_provider` and `debtorPhoneNumber`.
 
 The hosted database is upgraded automatically on startup when
 `DB_AUTO_MIGRATE=true` is set on Render.

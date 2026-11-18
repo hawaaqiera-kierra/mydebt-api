@@ -116,9 +116,30 @@ async function applySchemaIfRequested() {
       }
     }
     await applyPenaltyInheritanceFix(connection);
+    await applyDebtorColumnCleanup(connection);
     console.log('Database schema is ready.');
   } finally {
     await connection.end();
+  }
+}
+
+/** Idempotent cleanup for unused debtor columns. */
+async function applyDebtorColumnCleanup(connection) {
+  const [columns] = await connection.query(
+    `SELECT COLUMN_NAME
+       FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'debtor'
+        AND COLUMN_NAME IN ('auth_provider', 'debtorPhoneNumber')`
+  );
+  const existing = new Set(columns.map((column) => column.COLUMN_NAME));
+  const drops = [];
+  if (existing.has('auth_provider')) drops.push('auth_provider');
+  if (existing.has('debtorPhoneNumber')) drops.push('debtorPhoneNumber');
+  if (drops.length) {
+    await connection.query(
+      `ALTER TABLE debtor DROP COLUMN ${drops.join(', DROP COLUMN ')}`
+    );
   }
 }
 

@@ -7,8 +7,6 @@ CREATE TABLE IF NOT EXISTS debtor (
   debtorName varchar(100) NOT NULL,
   debtorEmail varchar(120) NOT NULL,
   debtorPassword varchar(255) NOT NULL,
-  auth_provider varchar(20) NOT NULL DEFAULT 'local',
-  debtorPhoneNumber varchar(20) DEFAULT NULL,
   monthlyIncome decimal(12,2) DEFAULT NULL,
   monthlyExpenses decimal(12,2) DEFAULT NULL,
   currency varchar(10) DEFAULT 'MYR',
