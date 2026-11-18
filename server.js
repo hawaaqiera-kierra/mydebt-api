@@ -1399,10 +1399,6 @@ const updateDebt = async (req, res) => {
     const sets = [];
     const vals = [];
     const provided = (key) => req.body[key] !== undefined && req.body[key] !== null && req.body[key] !== '';
-    const bodyStudyEndDate = provided('studyEndDate') ? String(req.body.studyEndDate) : null;
-    if (bodyStudyEndDate && !isDateString(bodyStudyEndDate)) {
-      return res.status(400).json({ error: 'Study end date must be a valid date (YYYY-MM-DD).' });
-    }
 
     // The type is derived from the subtype tables; it is never stored in debts.
     let debtType = current.debtType;
@@ -1504,12 +1500,9 @@ const updateDebt = async (req, res) => {
       const studyLevel = provided('studyLevel')
         ? String(req.body.studyLevel).trim()
         : existing[0]?.studyLevel || '';
-      const studyEndDate = bodyStudyEndDate || existing[0]?.studyEndDate || null;
+      const studyEndDate = existing[0]?.studyEndDate || null;
       if (!institutionName) return res.status(400).json({ error: 'Please enter the institution name for PTPTN.' });
       if (!studyLevel) return res.status(400).json({ error: 'Please enter the study level for PTPTN.' });
-      if (!studyEndDate) {
-        return res.status(400).json({ error: 'Please enter a valid PTPTN study end date.' });
-      }
       if (institutionName.length > 120) return res.status(400).json({ error: 'Institution name must be 120 characters or fewer.' });
       if (studyLevel.length > 60) return res.status(400).json({ error: 'Study level must be 60 characters or fewer.' });
       subtype = { type: 'PTPTN', institutionName, studyLevel, studyEndDate };
@@ -1577,8 +1570,8 @@ const updateDebt = async (req, res) => {
       const [ptptnRows] = await connection.query('SELECT debtID FROM debt_ptptn WHERE debtID = ? LIMIT 1', [debtId]);
       if (ptptnRows.length) {
         await connection.query(
-          'UPDATE debt_ptptn SET institutionName = ?, studyLevel = ?, studyEndDate = ? WHERE debtID = ?',
-          [subtype.institutionName, subtype.studyLevel, subtype.studyEndDate, debtId]
+          'UPDATE debt_ptptn SET institutionName = ?, studyLevel = ? WHERE debtID = ?',
+          [subtype.institutionName, subtype.studyLevel, debtId]
         );
       } else {
         await connection.query(
@@ -2136,10 +2129,18 @@ app.get('/api/calculator', async (req, res) => {
     const bnplProvider = req.query.bnplType ? String(req.query.bnplType) : 'SPayLater';
     const principalAmount = toAmount(req.query.principalAmount ?? req.query.amount);
     const months = Number(req.query.installmentDuration ?? req.query.months);
+    const studyEndDate = req.query.studyEndDate ? String(req.query.studyEndDate) : null;
     const rawMonthly =
       req.query.monthlyInstallment === undefined || req.query.monthlyInstallment === ''
         ? null
         : toAmount(req.query.monthlyInstallment);
+
+    if (debtType === 'PTPTN' && (!studyEndDate || !isDateString(studyEndDate))) {
+      return res.status(400).json({ error: 'Please enter a valid PTPTN study end date.' });
+    }
+    if (studyEndDate && !isDateString(studyEndDate)) {
+      return res.status(400).json({ error: 'Study end date must be a valid date (YYYY-MM-DD).' });
+    }
 
     if (!Number.isFinite(principalAmount) || principalAmount <= 0) {
       return res.status(400).json({ error: 'Principal must be greater than 0.' });
@@ -2232,6 +2233,28 @@ app.get('/api/calculator', async (req, res) => {
     };
     const suggestedDate = suggestedWaitMonths === null ? null : monthKey(suggestedWaitMonths);
 
+    let waiverDeadline = null;
+    let waiverEligible = false;
+    let timingAdvice = null;
+    if (debtType === 'PTPTN' && studyEndDate) {
+      const end = parseLocalDate(studyEndDate);
+      if (end) {
+        const deadline = addMonths(end, 12);
+        waiverDeadline = formatDate(deadline);
+        waiverEligible = today <= deadline;
+        const deadlineMonth = waiverDeadline.slice(0, 7);
+        if (newDti <= 35) {
+          timingAdvice = `Affordable now. To use the full ujrah waiver, settle the loan in full by ${waiverDeadline}.`;
+        } else if (suggestedDate && suggestedDate <= deadlineMonth) {
+          timingAdvice = `DTI is projected to be healthy by ${suggestedDate}, which is before the ${waiverDeadline} ujrah waiver deadline.`;
+        } else if (suggestedDate) {
+          timingAdvice = `DTI is projected to be healthy by ${suggestedDate}, but that is after the ${waiverDeadline} ujrah waiver deadline. A smaller amount or clearing current debt sooner may preserve the waiver.`;
+        } else {
+          timingAdvice = `No healthy timing was found within the projection. The ujrah waiver deadline is ${waiverDeadline}.`;
+        }
+      }
+    }
+
     // The first existing debt that will be fully cleared.
     const firstClear = payoffRows
       .slice()
@@ -2269,6 +2292,10 @@ app.get('/api/calculator', async (req, res) => {
       suggestedWaitMonths,
       manageableWaitMonths,
       suggestedDate,
+      studyEndDate,
+      waiverDeadline,
+      waiverEligible,
+      timingAdvice,
       firstClearDebtName: firstClear?.debtName ?? null,
       firstClearDate: firstClear ? monthKey(firstClear.monthsLeft) : null,
       firstClearDti: firstClearDti === null ? null : Math.round(firstClearDti * 10) / 10,
