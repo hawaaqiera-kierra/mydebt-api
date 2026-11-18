@@ -1,6 +1,6 @@
 -- MyDebt database schema (fresh install)
 -- Use this file when creating a new local or hosted MySQL/TiDB database.
--- Existing databases should run database/migrations/006_child_tables_debtid_primary_key.sql instead.
+-- Existing databases should run the migrations in database/migrations/ (006 and 007).
 
 CREATE TABLE IF NOT EXISTS debtor (
   debtorID int(11) NOT NULL AUTO_INCREMENT,
@@ -9,10 +9,6 @@ CREATE TABLE IF NOT EXISTS debtor (
   debtorPassword varchar(255) NOT NULL,
   monthlyIncome decimal(12,2) DEFAULT NULL,
   monthlyExpenses decimal(12,2) DEFAULT NULL,
-  currency varchar(10) DEFAULT 'MYR',
-  payoff_method varchar(10) DEFAULT 'avalanche',
-  notify_reminders tinyint(1) DEFAULT 1,
-  notify_overdue tinyint(1) DEFAULT 1,
   reset_token varchar(255) DEFAULT NULL,
   reset_expires datetime DEFAULT NULL,
   reset_attempts int(11) DEFAULT 0,

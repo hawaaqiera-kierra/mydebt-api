@@ -126,17 +126,24 @@ async function applySchemaIfRequested() {
 
 /** Idempotent cleanup for unused debtor columns. */
 async function applyDebtorColumnCleanup(connection) {
+  const unusedColumns = [
+    'auth_provider',
+    'debtorPhoneNumber',
+    'currency',
+    'payoff_method',
+    'notify_reminders',
+    'notify_overdue',
+  ];
   const [columns] = await connection.query(
     `SELECT COLUMN_NAME
        FROM information_schema.COLUMNS
       WHERE TABLE_SCHEMA = DATABASE()
         AND TABLE_NAME = 'debtor'
-        AND COLUMN_NAME IN ('auth_provider', 'debtorPhoneNumber')`
+        AND COLUMN_NAME IN (?)`,
+    [unusedColumns]
   );
   const existing = new Set(columns.map((column) => column.COLUMN_NAME));
-  const drops = [];
-  if (existing.has('auth_provider')) drops.push('auth_provider');
-  if (existing.has('debtorPhoneNumber')) drops.push('debtorPhoneNumber');
+  const drops = unusedColumns.filter((column) => existing.has(column));
   if (drops.length) {
     await connection.query(
       `ALTER TABLE debtor DROP COLUMN ${drops.join(', DROP COLUMN ')}`
@@ -625,6 +632,13 @@ app.get('/api/health', async (req, res) => {
         WHERE TABLE_SCHEMA = DATABASE()
           AND TABLE_NAME IN ('debt_ptptn', 'debt_bnpl')`
     );
+    const [debtorColumns] = await pool.query(
+      `SELECT COLUMN_NAME
+         FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'debtor'
+          AND COLUMN_NAME IN ('currency', 'payoff_method', 'notify_reminders', 'notify_overdue')`
+    );
     const childPrimaryKey = (table) => {
       const columns = childColumns.filter((column) => column.TABLE_NAME === table);
       if (columns.some((column) => column.COLUMN_NAME === 'id')) return 'id';
@@ -641,6 +655,7 @@ app.get('/api/health', async (req, res) => {
       schema: {
         debtPtptnPrimaryKey: childPrimaryKey('debt_ptptn'),
         debtBnplPrimaryKey: childPrimaryKey('debt_bnpl'),
+        debtorUnusedColumns: debtorColumns.map((column) => column.COLUMN_NAME),
       },
     });
   } catch (err) {
@@ -748,7 +763,6 @@ app.post('/api/register/verify', async (req, res) => {
         debtorID: result.insertId,
         debtorName: p.debtorName,
         debtorEmail,
-        currency: 'MYR',
         monthlyIncome: null,
         monthlyExpenses: null,
       },
@@ -809,7 +823,7 @@ app.post('/api/login', async (req, res) => {
     if (!debtorEmail || !debtorPassword) return res.status(400).json({ error: 'Please enter your email and password.' });
 
     const [rows] = await pool.query(
-      `SELECT debtorID, debtorName, debtorEmail, debtorPassword, currency,
+      `SELECT debtorID, debtorName, debtorEmail, debtorPassword,
               monthlyIncome, monthlyExpenses
          FROM debtor WHERE debtorEmail = ?`,
       [debtorEmail]
@@ -824,7 +838,6 @@ app.post('/api/login', async (req, res) => {
         debtorID: user.debtorID,
         debtorName: user.debtorName,
         debtorEmail: user.debtorEmail,
-        currency: user.currency || 'MYR',
         monthlyIncome: user.monthlyIncome,
         monthlyExpenses: user.monthlyExpenses,
       },
@@ -956,7 +969,7 @@ app.post('/api/profile', async (req, res) => {
     if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
 
     const [rows] = await pool.query(
-      'SELECT debtorID, debtorName, debtorEmail, monthlyIncome, monthlyExpenses, currency FROM debtor WHERE debtorID = ?',
+      'SELECT debtorID, debtorName, debtorEmail, monthlyIncome, monthlyExpenses FROM debtor WHERE debtorID = ?',
       [debtorId]
     );
     if (!rows.length) return res.status(404).json({ error: 'Account not found.' });
@@ -1001,7 +1014,7 @@ app.post('/api/profile/update', async (req, res) => {
     ]);
 
     const [rows] = await pool.query(
-      'SELECT debtorID, debtorName, debtorEmail, monthlyIncome, monthlyExpenses, currency FROM debtor WHERE debtorID = ?',
+      'SELECT debtorID, debtorName, debtorEmail, monthlyIncome, monthlyExpenses FROM debtor WHERE debtorID = ?',
       [debtorId]
     );
     if (!rows.length) return res.status(404).json({ error: 'Account not found.' });
@@ -1039,68 +1052,6 @@ app.post('/api/profile/password', async (req, res) => {
 
     const hash = await bcrypt.hash(newPassword, 10);
     await pool.query('UPDATE debtor SET debtorPassword = ? WHERE debtorID = ?', [hash, debtorId]);
-    res.json({ ok: true });
-  } catch (err) {
-    serverError(res, err);
-  }
-});
-
-// ---------- Settings ----------
-const BOOL_SETTINGS = ['notify_reminders', 'notify_overdue'];
-const CURRENCIES = ['MYR', 'USD', 'SGD', 'EUR', 'GBP', 'JPY', 'IDR', 'THB', 'AUD', 'CNY'];
-
-app.post('/api/settings', async (req, res) => {
-  try {
-    const debtorId = toDebtorId(req.body.debtorID);
-    if (!debtorId) return res.status(400).json({ error: 'Invalid debtor.' });
-
-    const [rows] = await pool.query(
-      `SELECT debtorName, debtorEmail, currency, payoff_method,
-              notify_reminders, notify_overdue
-       FROM debtor WHERE debtorID = ?`,
-      [debtorId]
-    );
-    const u = rows[0];
-    if (!u) return res.status(404).json({ error: 'Account not found.' });
-
-    res.json({
-      settings: {
-        debtorName: u.debtorName,
-        debtorEmail: u.debtorEmail,
-        currency: u.currency,
-        payoff_method: u.payoff_method,
-        notify_reminders: !!u.notify_reminders,
-        notify_overdue: !!u.notify_overdue,
-      },
-    });
-  } catch (err) {
-    serverError(res, err);
-  }
-});
-
-app.post('/api/settings/update', async (req, res) => {
-  try {
-    const debtorId = toDebtorId(req.body.debtorID);
-    if (!debtorId) return res.status(400).json({ error: 'Invalid debtor.' });
-
-    const updates = {};
-    for (const field of BOOL_SETTINGS) {
-      if (typeof req.body[field] === 'boolean') updates[field] = req.body[field] ? 1 : 0;
-    }
-    if (['avalanche', 'snowball'].includes(req.body.payoff_method)) {
-      updates.payoff_method = req.body.payoff_method;
-    }
-    if (req.body.currency !== undefined) {
-      const currency = String(req.body.currency).toUpperCase();
-      if (!CURRENCIES.includes(currency)) {
-        return res.status(400).json({ error: 'Please choose a supported currency.' });
-      }
-      updates.currency = currency;
-    }
-    if (Object.keys(updates).length === 0) return res.status(400).json({ error: 'Nothing to update.' });
-
-    const setClause = Object.keys(updates).map((k) => `${k} = ?`).join(', ');
-    await pool.query(`UPDATE debtor SET ${setClause} WHERE debtorID = ?`, [...Object.values(updates), debtorId]);
     res.json({ ok: true });
   } catch (err) {
     serverError(res, err);
@@ -1756,12 +1707,7 @@ app.get('/api/priority', async (req, res) => {
     );
     const avalanche = [...debts].sort((a, b) => Number(b.interestRate) - Number(a.interestRate) || Number(a.remainingAmount) - Number(b.remainingAmount));
     const snowball = [...debts].sort((a, b) => Number(a.remainingAmount) - Number(b.remainingAmount) || Number(b.interestRate) - Number(a.interestRate));
-    const [prefs] = await pool.query('SELECT payoff_method FROM debtor WHERE debtorID = ?', [debtorId]);
-    res.json({
-      avalanche,
-      snowball,
-      method: prefs[0]?.payoff_method === 'snowball' ? 'snowball' : 'avalanche',
-    });
+    res.json({ avalanche, snowball });
   } catch (err) {
     serverError(res, err);
   }
@@ -1772,12 +1718,6 @@ app.get('/api/reminders', async (req, res) => {
   try {
     const debtorId = toDebtorId(req.query.debtorID);
     if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
-    const [u] = await pool.query(
-      'SELECT notify_reminders, notify_overdue FROM debtor WHERE debtorID = ?',
-      [debtorId]
-    );
-    const notifyReminders = !!u[0]?.notify_reminders;
-    const notifyOverdue = !!u[0]?.notify_overdue;
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const [debts] = await pool.query(
@@ -1826,12 +1766,10 @@ app.get('/api/reminders', async (req, res) => {
           days,
           overdue,
           due_soon: dueSoon,
-          // Whether this item should also raise a device notification.
-          remind: overdue ? notifyOverdue : dueSoon ? notifyReminders : false
         };
       })
       .filter(Boolean);
-    res.json({ reminders, notify_reminders: notifyReminders, notify_overdue: notifyOverdue });
+    res.json({ reminders });
   } catch (err) {
     serverError(res, err);
   }
