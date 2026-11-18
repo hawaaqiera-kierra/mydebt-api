@@ -117,6 +117,7 @@ async function applySchemaIfRequested() {
     }
     await applyPenaltyInheritanceFix(connection);
     await applyDebtorColumnCleanup(connection);
+    await applySubtypePrimaryKeyFix(connection);
     console.log('Database schema is ready.');
   } finally {
     await connection.end();
@@ -140,6 +141,74 @@ async function applyDebtorColumnCleanup(connection) {
     await connection.query(
       `ALTER TABLE debtor DROP COLUMN ${drops.join(', DROP COLUMN ')}`
     );
+  }
+}
+
+/**
+ * Child subtype tables inherit the parent debt key.
+ * Remove the legacy auto-increment `id` from debt_ptptn / debt_bnpl and make
+ * debtID their primary key. This is idempotent and safe for fresh databases.
+ */
+async function applySubtypePrimaryKeyFix(connection) {
+  const tables = ['debt_ptptn', 'debt_bnpl'];
+  const [columns] = await connection.query(
+    `SELECT TABLE_NAME, COLUMN_NAME
+       FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME IN ('debt_ptptn', 'debt_bnpl')`
+  );
+
+  for (const table of tables) {
+    const tableColumns = columns.filter((column) => column.TABLE_NAME === table);
+    if (!tableColumns.some((column) => column.COLUMN_NAME === 'id')) continue;
+
+    // If an older database has duplicate subtype rows, keep the lowest legacy id.
+    const [duplicates] = await connection.query(
+      `SELECT debtID FROM \`${table}\` GROUP BY debtID HAVING COUNT(*) > 1 LIMIT 1`
+    );
+    if (duplicates.length) {
+      await connection.query(
+        `DELETE child FROM \`${table}\` child
+           JOIN \`${table}\` keep
+             ON keep.debtID = child.debtID AND keep.id < child.id`
+      );
+    }
+
+    const [indexes] = await connection.query(
+      `SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE, SEQ_IN_INDEX
+         FROM information_schema.STATISTICS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
+        ORDER BY INDEX_NAME, SEQ_IN_INDEX`,
+      [table]
+    );
+
+    const byIndex = new Map();
+    for (const index of indexes) {
+      if (!byIndex.has(index.INDEX_NAME)) byIndex.set(index.INDEX_NAME, []);
+      byIndex.get(index.INDEX_NAME).push(index);
+    }
+    const primary = (byIndex.get('PRIMARY') || []).map((index) => index.COLUMN_NAME);
+    const uniqueDebtIndexes = [...byIndex.entries()]
+      .filter(([name, entries]) =>
+        name !== 'PRIMARY' &&
+        entries.length === 1 &&
+        entries[0].COLUMN_NAME === 'debtID' &&
+        Number(entries[0].NON_UNIQUE) === 0
+      )
+      .map(([name]) => name);
+
+    const clauses = [];
+    if (primary.length) clauses.push('DROP PRIMARY KEY');
+    clauses.push('DROP COLUMN `id`');
+    for (const indexName of uniqueDebtIndexes) {
+      clauses.push(`DROP INDEX \`${indexName.replace(/`/g, '``')}\``);
+    }
+    if (!(primary.length === 1 && primary[0] === 'debtID')) {
+      clauses.push('ADD PRIMARY KEY (`debtID`)');
+    }
+
+    await connection.query(`ALTER TABLE \`${table}\` ${clauses.join(', ')}`);
+    console.log(`${table}: debtID is now the primary key.`);
   }
 }
 
@@ -1340,10 +1409,10 @@ const updateDebt = async (req, res) => {
 
     await connection.beginTransaction();
     // Keep the subtype tables in sync without replacing rows unnecessarily.
-    // This preserves subtype IDs when the debt type does not change.
+    // This preserves the subtype row when the debt type does not change.
     if (subtype.type === 'BNPL') {
       await connection.query('DELETE FROM debt_ptptn WHERE debtID = ?', [debtId]);
-      const [bnplRows] = await connection.query('SELECT id FROM debt_bnpl WHERE debtID = ? LIMIT 1', [debtId]);
+      const [bnplRows] = await connection.query('SELECT debtID FROM debt_bnpl WHERE debtID = ? LIMIT 1', [debtId]);
       if (bnplRows.length) {
         await connection.query(
           'UPDATE debt_bnpl SET bnplType = ?, lateCharge = ? WHERE debtID = ?',
@@ -1357,7 +1426,7 @@ const updateDebt = async (req, res) => {
       }
     } else {
       await connection.query('DELETE FROM debt_bnpl WHERE debtID = ?', [debtId]);
-      const [ptptnRows] = await connection.query('SELECT id FROM debt_ptptn WHERE debtID = ? LIMIT 1', [debtId]);
+      const [ptptnRows] = await connection.query('SELECT debtID FROM debt_ptptn WHERE debtID = ? LIMIT 1', [debtId]);
       if (ptptnRows.length) {
         await connection.query(
           'UPDATE debt_ptptn SET institutionName = ?, studyLevel = ? WHERE debtID = ?',

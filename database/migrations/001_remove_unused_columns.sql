@@ -5,9 +5,10 @@
 -- 1. Move debt type out of the base debts table (inheritance via debt_ptptn/debt_bnpl).
 -- 2. Remove duplicated BNPL provider from debts (stored in debt_bnpl).
 -- 3. Remove unused debtor settings: notify_weekly, biometric_lock.
--- 4. Keep all primary keys AUTO_INCREMENT.
+-- 4. Keep AUTO_INCREMENT on debtor, debts and payments; subtype tables inherit debtID.
 --
 -- IMPORTANT: back up the database before running this file in production.
+-- Run this file before 006_child_tables_debtid_primary_key.sql.
 -- MySQL DDL statements commit automatically, so run this during a maintenance window.
 
 -- ---------------------------------------------------------------------------
@@ -92,7 +93,8 @@ LEFT JOIN debt_bnpl bn ON bn.debtID = d.debtID;
 --   debtor.debtorID
 --   debts.debtID
 --   payments.paymentID
---   debt_ptptn.id
---   debt_bnpl.id
 -- New rows receive the next ID automatically; updates keep the existing ID.
--- No change is required for this.
+--
+-- Note: the child subtype tables no longer have their own `id`.
+-- See 006_child_tables_debtid_primary_key.sql; they use debtID as the
+-- primary key because they inherit from debts.

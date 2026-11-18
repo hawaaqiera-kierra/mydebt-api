@@ -1,6 +1,6 @@
 -- MyDebt database schema (fresh install)
 -- Use this file when creating a new local or hosted MySQL/TiDB database.
--- Existing databases should run database/migrations/001_remove_unused_columns.sql instead.
+-- Existing databases should run database/migrations/006_child_tables_debtid_primary_key.sql instead.
 
 CREATE TABLE IF NOT EXISTS debtor (
   debtorID int(11) NOT NULL AUTO_INCREMENT,
@@ -43,24 +43,23 @@ CREATE TABLE IF NOT EXISTS debts (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 -- PTPTN-specific fields (inheritance subtype).
+-- debtID is the primary key and the foreign key to debts.debtID.
+-- There is no separate subtype id: one subtype row exists per debt.
 CREATE TABLE IF NOT EXISTS debt_ptptn (
-  id int(11) NOT NULL AUTO_INCREMENT,
   debtID int(11) NOT NULL,
   institutionName varchar(120) NOT NULL,
   studyLevel varchar(60) NOT NULL,
-  PRIMARY KEY (id),
-  UNIQUE KEY uq_debt_ptptn_debt (debtID),
+  PRIMARY KEY (debtID),
   CONSTRAINT debt_ptptn_ibfk_1 FOREIGN KEY (debtID) REFERENCES debts (debtID) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 -- BNPL-specific fields (inheritance subtype).
+-- debtID is the primary key and the foreign key to debts.debtID.
 CREATE TABLE IF NOT EXISTS debt_bnpl (
-  id int(11) NOT NULL AUTO_INCREMENT,
   debtID int(11) NOT NULL,
   bnplType varchar(60) NOT NULL,
   lateCharge decimal(12,2) NOT NULL DEFAULT 0.00,
-  PRIMARY KEY (id),
-  UNIQUE KEY uq_debt_bnpl_debt (debtID),
+  PRIMARY KEY (debtID),
   CONSTRAINT debt_bnpl_ibfk_1 FOREIGN KEY (debtID) REFERENCES debts (debtID) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
