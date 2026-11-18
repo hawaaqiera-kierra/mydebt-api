@@ -857,6 +857,14 @@ app.get('/api/health', async (req, res) => {
           AND TABLE_NAME = 'debt_ptptn'
           AND COLUMN_NAME = 'studyEndDate'`
     );
+    const [paymentColumns] = await pool.query(
+      `SELECT COLUMN_NAME, IS_NULLABLE
+         FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'payments'
+          AND COLUMN_NAME IN ('paymentDate', 'paymentTime', 'scheduledDate')`
+    );
+    const paymentColumn = (name) => paymentColumns.find((column) => column.COLUMN_NAME === name);
     const childPrimaryKey = (table) => {
       const columns = childColumns.filter((column) => column.TABLE_NAME === table);
       if (columns.some((column) => column.COLUMN_NAME === 'id')) return 'id';
@@ -875,6 +883,9 @@ app.get('/api/health', async (req, res) => {
         debtBnplPrimaryKey: childPrimaryKey('debt_bnpl'),
         debtorUnusedColumns: debtorColumns.map((column) => column.COLUMN_NAME),
         ptptnStudyEndDate: ptptnColumns.length > 0,
+        paymentScheduledDate: Boolean(paymentColumn('scheduledDate')),
+        paymentDateNullable: paymentColumn('paymentDate')?.IS_NULLABLE === 'YES',
+        paymentTimeNullable: paymentColumn('paymentTime')?.IS_NULLABLE === 'YES',
       },
     });
   } catch (err) {
@@ -1445,6 +1456,7 @@ app.post('/api/debts', async (req, res) => {
       );
     }
     await connection.commit();
+    await syncCurrentMonthPaymentStatus(debtorId);
     const [rows] = await pool.query('SELECT * FROM debt_details WHERE debtID = ?', [debtId]);
     const debt = rows[0];
     res.status(201).json({
@@ -1469,9 +1481,33 @@ app.get('/api/debts', async (req, res) => {
       'SELECT * FROM debt_details WHERE debtorID = ? AND status <> ? ORDER BY created_at DESC',
       [debtorId, 'deleted']
     );
+    const now = new Date();
+    const [currentPayments] = await pool.query(
+      `SELECT p.debtID, p.paymentStatus
+         FROM payments p
+         JOIN debts d ON d.debtID = p.debtID
+        WHERE d.debtorID = ? AND d.status <> 'deleted'
+          AND (
+            (p.paymentStatus = 'completed'
+              AND YEAR(p.paymentDate) = ? AND MONTH(p.paymentDate) = ?)
+            OR
+            (p.paymentStatus IN ('pending', 'overdue')
+              AND YEAR(p.scheduledDate) = ? AND MONTH(p.scheduledDate) = ?)
+          )`,
+      [debtorId, now.getFullYear(), now.getMonth() + 1, now.getFullYear(), now.getMonth() + 1]
+    );
+    const statusPriority = { completed: 3, overdue: 2, pending: 1 };
+    const currentStatus = new Map();
+    for (const payment of currentPayments) {
+      const previous = currentStatus.get(payment.debtID);
+      if (!previous || statusPriority[payment.paymentStatus] > statusPriority[previous]) {
+        currentStatus.set(payment.debtID, payment.paymentStatus);
+      }
+    }
     res.json({
       debts: rows.map((debt) => ({
         ...debt,
+        currentPaymentStatus: currentStatus.get(debt.debtID) ?? null,
         latePreview: lateChargePreview(debt),
         freeOption: freeOptionForDebt(debt),
       })),
@@ -1708,6 +1744,7 @@ const updateDebt = async (req, res) => {
 
     await connection.query(`UPDATE debts SET ${sets.join(', ')} WHERE debtID = ?`, [...vals, debtId]);
     await connection.commit();
+    await syncCurrentMonthPaymentStatus(debtorId);
 
     const [updated] = await pool.query('SELECT * FROM debt_details WHERE debtID = ?', [debtId]);
     const debt = updated[0];
