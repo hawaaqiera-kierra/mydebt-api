@@ -9,8 +9,7 @@
 --
 -- Back up the database before running this in production.
 
-ALTER TABLE debtor
-  DROP COLUMN currency,
-  DROP COLUMN payoff_method,
-  DROP COLUMN notify_reminders,
-  DROP COLUMN notify_overdue;
+ALTER TABLE debtor DROP COLUMN currency;
+ALTER TABLE debtor DROP COLUMN payoff_method;
+ALTER TABLE debtor DROP COLUMN notify_reminders;
+ALTER TABLE debtor DROP COLUMN notify_overdue;

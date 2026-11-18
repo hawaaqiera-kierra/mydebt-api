@@ -143,11 +143,9 @@ async function applyDebtorColumnCleanup(connection) {
     [unusedColumns]
   );
   const existing = new Set(columns.map((column) => column.COLUMN_NAME));
-  const drops = unusedColumns.filter((column) => existing.has(column));
-  if (drops.length) {
-    await connection.query(
-      `ALTER TABLE debtor DROP COLUMN ${drops.join(', DROP COLUMN ')}`
-    );
+  for (const column of unusedColumns) {
+    if (!existing.has(column)) continue;
+    await connection.query(`ALTER TABLE debtor DROP COLUMN \`${column}\``);
   }
 }
 
