@@ -1647,17 +1647,22 @@ app.post('/api/debts/:id/payments', async (req, res) => {
     if (!Number.isInteger(debtId) || debtId <= 0) return res.status(400).json({ error: 'Invalid debt.' });
 
     const amount = toAmount(req.body.amount);
-    const paidOnTime = typeof req.body.paidOnTime === 'boolean' ? req.body.paidOnTime : null;
     const paymentDate = req.body.paymentDate ? String(req.body.paymentDate) : formatDate(new Date());
-    const paymentStatus = ['completed', 'pending', 'failed'].includes(req.body.paymentStatus)
-      ? req.body.paymentStatus
-      : 'completed';
+    const paymentStatus = req.body.paymentStatus ? String(req.body.paymentStatus) : 'completed';
     const paymentTime = req.body.paymentTime ? String(req.body.paymentTime) : new Date().toTimeString().slice(0, 8);
 
     if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: 'Amount must be greater than 0.' });
+    if (paymentStatus !== 'completed') {
+      return res.status(400).json({ error: 'Only completed payments can be logged.' });
+    }
     if (!isDateString(paymentDate)) return res.status(400).json({ error: 'Payment date must be a valid date (YYYY-MM-DD).' });
     if (!/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(paymentTime)) {
       return res.status(400).json({ error: 'Payment time must be a valid time (HH:MM or HH:MM:SS).' });
+    }
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    if (parseLocalDate(paymentDate) > today) {
+      return res.status(400).json({ error: 'Payment date cannot be in the future.' });
     }
 
     await connection.beginTransaction();
@@ -1700,7 +1705,7 @@ app.post('/api/debts/:id/payments', async (req, res) => {
       });
     }
 
-    const preview = lateChargePreview(debt, { amount, paidOnTime, paymentDate });
+    const preview = lateChargePreview(debt, { amount, paymentDate });
     const late = preview.isLate;
     const penalty = late ? preview.lateFee : 0;
     const totalAmount = round2(amount + penalty);
@@ -1716,8 +1721,7 @@ app.post('/api/debts/:id/payments', async (req, res) => {
     await connection.commit();
 
     const [history] = await pool.query('SELECT * FROM payments WHERE debtID = ? ORDER BY paymentDate DESC, paymentID DESC', [debtId]);
-    const policy = policyForDebt(debt);
-    const chargeRate = Number(policy.annualRate) / 100;
+    const chargeRate = Math.round((Number(debt.interestRate) / 100) * 10000) / 10000;
 
     res.json({
       ok: true,
