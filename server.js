@@ -411,6 +411,92 @@ const countElapsedInstallments = (start, dueDay, duration, today) => {
   return count;
 };
 
+/**
+ * Keep the current month's scheduled payment rows in sync.
+ * Upcoming/current due rows are `pending`; rows whose due date has passed are
+ * `overdue`. Logging a payment turns that row into `completed`.
+ */
+const syncCurrentMonthPaymentStatus = async (debtorId) => {
+  const now = new Date();
+  now.setHours(0, 0, 0, 0);
+  const year = now.getFullYear();
+  const month = now.getMonth();
+
+  const [debts] = await pool.query(
+    `SELECT debtID, monthlyInstallment, remainingAmount, dueDate, startDate, created_at
+       FROM debts
+      WHERE debtorID = ? AND status = 'active'`,
+    [debtorId]
+  );
+  if (!debts.length) return;
+
+  const [completedRows] = await pool.query(
+    `SELECT DISTINCT p.debtID
+       FROM payments p
+       JOIN debts d ON d.debtID = p.debtID
+      WHERE d.debtorID = ?
+        AND p.paymentStatus = 'completed'
+        AND YEAR(p.paymentDate) = ?
+        AND MONTH(p.paymentDate) = ?`,
+    [debtorId, year, month + 1]
+  );
+  const completed = new Set(completedRows.map((row) => row.debtID));
+
+  await pool.query(
+    `UPDATE payments
+        SET paymentStatus = 'overdue'
+      WHERE paymentStatus = 'pending'
+        AND paymentDate < ?
+        AND debtID IN (SELECT debtID FROM debts WHERE debtorID = ?)`,
+    [formatDate(now), debtorId]
+  );
+
+  for (const debt of debts) {
+    if (completed.has(debt.debtID)) continue;
+    const monthly = Number(debt.monthlyInstallment || 0);
+    const remaining = Number(debt.remainingAmount || 0);
+    const amount = round2(Math.min(monthly, remaining));
+    if (amount <= 0) continue;
+
+    const dueDay = Number(debt.dueDate);
+    const dueDate = dueDateInMonth(year, month, dueDay);
+    const startDate = parseLocalDate(debt.startDate);
+    const addedDate = parseLocalDate(debt.created_at);
+    const effectiveStart = startDate && addedDate
+      ? startDate > addedDate ? startDate : addedDate
+      : startDate || addedDate;
+    if (effectiveStart && dueDate < effectiveStart) continue;
+
+    const paymentStatus = dueDate < now ? 'overdue' : 'pending';
+    const dueDateString = formatDate(dueDate);
+    const [existing] = await pool.query(
+      `SELECT paymentID
+         FROM payments
+        WHERE debtID = ?
+          AND YEAR(paymentDate) = ?
+          AND MONTH(paymentDate) = ?
+          AND paymentStatus IN ('pending', 'overdue')
+        LIMIT 1`,
+      [debt.debtID, year, month + 1]
+    );
+
+    if (existing.length) {
+      await pool.query(
+        `UPDATE payments
+            SET amount = ?, paymentDate = ?, paymentStatus = ?
+          WHERE paymentID = ?`,
+        [amount, dueDateString, paymentStatus, existing[0].paymentID]
+      );
+    } else {
+      await pool.query(
+        `INSERT INTO payments (debtID, amount, paymentDate, paymentTime, paymentStatus)
+         VALUES (?, ?, ?, '00:00:00', ?)`,
+        [debt.debtID, amount, dueDateString, paymentStatus]
+      );
+    }
+  }
+};
+
 // Monthly debt commitment for the current calendar month: active debts that
 // are due this month and have not already been paid.
 const currentMonthDebtFor = async (debtorId) => {
@@ -431,6 +517,7 @@ const currentMonthDebtFor = async (debtorId) => {
        JOIN debts d ON d.debtID = p.debtID
       WHERE d.debtorID = ?
         AND d.status <> 'deleted'
+        AND p.paymentStatus = 'completed'
         AND YEAR(p.paymentDate) = ?
         AND MONTH(p.paymentDate) = ?`,
     [debtorId, year, month + 1]
@@ -476,6 +563,7 @@ const currentMonthPaidTotalFor = async (debtorId) => {
        JOIN debts d ON d.debtID = p.debtID
       WHERE d.debtorID = ?
         AND d.status <> 'deleted'
+        AND p.paymentStatus = 'completed'
         AND YEAR(p.paymentDate) = ?
         AND MONTH(p.paymentDate) = ?`,
     [debtorId, now.getFullYear(), now.getMonth() + 1]
@@ -1340,6 +1428,7 @@ app.get('/api/debts', async (req, res) => {
   try {
     const debtorId = toDebtorId(req.query.debtorID);
     if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
+    await syncCurrentMonthPaymentStatus(debtorId);
     const [rows] = await pool.query(
       'SELECT * FROM debt_details WHERE debtorID = ? AND status <> ? ORDER BY created_at DESC',
       [debtorId, 'deleted']
@@ -1680,17 +1769,19 @@ app.post('/api/debts/:id/payments', async (req, res) => {
       return res.status(400).json({ error: 'Amount exceeds remaining balance.' });
     }
 
-    // A debt can only be logged once per calendar month.
+    // A debt can only be logged once per calendar month. Pending/overdue rows
+    // are scheduled by the backend and become completed when the user pays.
     const [existingPayment] = await connection.query(
-      `SELECT paymentID
+      `SELECT paymentID, paymentStatus
          FROM payments
         WHERE debtID = ?
           AND YEAR(paymentDate) = YEAR(?)
           AND MONTH(paymentDate) = MONTH(?)
+        ORDER BY paymentStatus = 'completed' DESC
         LIMIT 1`,
       [debtId, paymentDate, paymentDate]
     );
-    if (existingPayment.length) {
+    if (existingPayment.length && existingPayment[0].paymentStatus === 'completed') {
       await connection.rollback();
       return res.status(409).json({
         error: 'A payment has already been logged for this debt this month.',
@@ -1703,11 +1794,22 @@ app.post('/api/debts/:id/payments', async (req, res) => {
     const penalty = late ? preview.lateFee : 0;
     const totalAmount = round2(amount + penalty);
 
-    const [result] = await connection.query(
-      'INSERT INTO payments (debtID, amount, paymentDate, paymentTime, paymentStatus) VALUES (?, ?, ?, ?, ?)',
-      [debtId, totalAmount, paymentDate, paymentTime, paymentStatus]
-    );
-    const paymentId = result.insertId;
+    let paymentId;
+    if (existingPayment.length) {
+      await connection.query(
+        `UPDATE payments
+            SET amount = ?, paymentDate = ?, paymentTime = ?, paymentStatus = 'completed'
+          WHERE paymentID = ?`,
+        [totalAmount, paymentDate, paymentTime, existingPayment[0].paymentID]
+      );
+      paymentId = existingPayment[0].paymentID;
+    } else {
+      const [result] = await connection.query(
+        'INSERT INTO payments (debtID, amount, paymentDate, paymentTime, paymentStatus) VALUES (?, ?, ?, ?, ?)',
+        [debtId, totalAmount, paymentDate, paymentTime, paymentStatus]
+      );
+      paymentId = result.insertId;
+    }
     const remaining = Math.max(0, Math.round((currentRemaining - amount) * 100) / 100);
     const status = remaining <= 0 ? 'paid' : 'active';
     await connection.query('UPDATE debts SET remainingAmount = ?, status = ? WHERE debtID = ?', [remaining, status, debtId]);
@@ -1878,6 +1980,7 @@ app.get('/api/reminders', async (req, res) => {
     if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
     const today = new Date();
     today.setHours(0, 0, 0, 0);
+    await syncCurrentMonthPaymentStatus(debtorId);
     const [debts] = await pool.query(
       'SELECT * FROM debt_details WHERE debtorID = ? AND status = ? ORDER BY dueDate ASC',
       [debtorId, 'active']
@@ -1890,6 +1993,7 @@ app.get('/api/reminders', async (req, res) => {
          JOIN debts d ON d.debtID = p.debtID
         WHERE d.debtorID = ?
           AND d.status <> 'deleted'
+          AND p.paymentStatus = 'completed'
           AND YEAR(p.paymentDate) = ?
           AND MONTH(p.paymentDate) = ?`,
       [debtorId, today.getFullYear(), today.getMonth() + 1]
@@ -1965,6 +2069,7 @@ app.get('/api/calendar', async (req, res) => {
          FROM payments p
          JOIN debts d ON d.debtID = p.debtID
         WHERE d.debtorID = ? AND d.status <> 'deleted'
+          AND p.paymentStatus = 'completed'
           AND YEAR(p.paymentDate) = ? AND MONTH(p.paymentDate) = ?`,
       [debtorId, year, month]
     );
@@ -1973,6 +2078,7 @@ app.get('/api/calendar', async (req, res) => {
          FROM payments p
          JOIN debts d ON d.debtID = p.debtID
         WHERE d.debtorID = ? AND d.status <> 'deleted'
+          AND p.paymentStatus = 'completed'
           AND YEAR(p.paymentDate) = ? AND MONTH(p.paymentDate) = ?`,
       [debtorId, today.getFullYear(), today.getMonth() + 1]
     );
@@ -2081,13 +2187,13 @@ app.get('/api/report', async (req, res) => {
       ? Math.round((inst / income) * 10000) / 100
       : inst > 0 ? 100 : 0;
     const [tot] = await pool.query(
-      'SELECT COALESCE(SUM(p.amount), 0) paid, COUNT(*) n FROM payments p JOIN debts d ON d.debtID = p.debtID WHERE d.debtorID = ? AND d.status <> ?',
+      "SELECT COALESCE(SUM(p.amount), 0) paid, COUNT(*) n FROM payments p JOIN debts d ON d.debtID = p.debtID WHERE d.debtorID = ? AND d.status <> ? AND p.paymentStatus = 'completed'",
       [debtorId, 'deleted']
     );
     const paidTotal = Number(tot[0]?.paid || 0);
     const paymentCount = Number(tot[0]?.n || 0);
     const [recent] = await pool.query(
-      'SELECT p.paymentID, p.amount, p.paymentDate, p.debtID, d.debtName FROM payments p JOIN debts d ON d.debtID = p.debtID WHERE d.debtorID = ? AND d.status <> ? ORDER BY p.paymentDate DESC, p.paymentID DESC LIMIT 8',
+      "SELECT p.paymentID, p.amount, p.paymentDate, p.debtID, d.debtName FROM payments p JOIN debts d ON d.debtID = p.debtID WHERE d.debtorID = ? AND d.status <> ? AND p.paymentStatus = 'completed' ORDER BY p.paymentDate DESC, p.paymentID DESC LIMIT 8",
       [debtorId, 'deleted']
     );
     const [cleared] = await pool.query(
@@ -2099,6 +2205,7 @@ app.get('/api/report', async (req, res) => {
          FROM payments p
          JOIN debts d ON d.debtID = p.debtID
         WHERE d.debtorID = ? AND d.status <> ?
+          AND p.paymentStatus = 'completed'
         ORDER BY p.paymentDate ASC, p.paymentID ASC`,
       [debtorId, 'deleted']
     );
@@ -2227,6 +2334,10 @@ app.get('/api/calculator', async (req, res) => {
     }
 
     const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    if (debtType === 'PTPTN' && parseLocalDate(studyEndDate) < today) {
+      return res.status(400).json({ error: 'Study end date cannot be before today.' });
+    }
     const monthKey = (offset) => {
       const date = new Date(today.getFullYear(), today.getMonth() + offset, 1);
       return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
