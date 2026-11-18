@@ -593,6 +593,18 @@ setInterval(() => {
 app.get('/api/health', async (req, res) => {
   try {
     await pool.query('SELECT 1');
+    const [childColumns] = await pool.query(
+      `SELECT TABLE_NAME, COLUMN_NAME, COLUMN_KEY
+         FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME IN ('debt_ptptn', 'debt_bnpl')`
+    );
+    const childPrimaryKey = (table) => {
+      const columns = childColumns.filter((column) => column.TABLE_NAME === table);
+      if (columns.some((column) => column.COLUMN_NAME === 'id')) return 'id';
+      const primary = columns.find((column) => column.COLUMN_KEY === 'PRI');
+      return primary ? primary.COLUMN_NAME : null;
+    };
     res.json({
       ok: true,
       database: 'connected',
@@ -600,6 +612,10 @@ app.get('/api/health', async (req, res) => {
       emailConfigured: EMAIL_CONFIGURED,
       emailKeyValid: getBrevoCredentialStatus().ok,
       emailKeyStatus: getBrevoCredentialStatus().status,
+      schema: {
+        debtPtptnPrimaryKey: childPrimaryKey('debt_ptptn'),
+        debtBnplPrimaryKey: childPrimaryKey('debt_bnpl'),
+      },
     });
   } catch (err) {
     console.error(err.message);
