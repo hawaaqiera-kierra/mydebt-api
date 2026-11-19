@@ -459,7 +459,7 @@ const countElapsedInstallments = (start, dueDay, duration, today) => {
  * Upcoming/current due rows are `pending`; rows whose due date has passed are
  * `overdue`. Logging a payment turns that row into `completed`.
  */
-const syncCurrentMonthPaymentStatus = async (debtorId) => {
+const syncScheduledPayment = async (debtorId) => {
   const now = new Date();
   now.setHours(0, 0, 0, 0);
   const year = now.getFullYear();
@@ -595,6 +595,34 @@ const totalMonthlyDebtFor = async (debtorId) => {
     [debtorId]
   );
   return round2(Number(rows[0]?.total || 0));
+};
+
+/** SDD method: calculateDTI(). */
+const calculateDTI = (monthlyIncome, totalMonthlyDebt) => {
+  const income = Number(monthlyIncome || 0);
+  const debt = Number(totalMonthlyDebt || 0);
+  const dti = income > 0
+    ? Math.round((debt / income) * 10000) / 100
+    : debt > 0 ? 100 : 0;
+  let level = 'Healthy';
+  if (dti >= 50) level = 'High Risk';
+  else if (dti > 35) level = 'Caution';
+  return { dti, level };
+};
+
+/** SDD method: calculatePaymentPriority(). */
+const calculatePaymentPriority = (debts) => {
+  const avalanche = [...debts].sort(
+    (a, b) =>
+      Number(b.interestRate) - Number(a.interestRate) ||
+      Number(a.remainingAmount) - Number(b.remainingAmount)
+  );
+  const snowball = [...debts].sort(
+    (a, b) =>
+      Number(a.remainingAmount) - Number(b.remainingAmount) ||
+      Number(b.interestRate) - Number(a.interestRate)
+  );
+  return { avalanche, snowball };
 };
 
 /** Total payments logged this calendar month (budget view only). */
@@ -762,7 +790,7 @@ const bnplPolicyValues = (provider) => {
 // Calculates the base payment plus the fee that applies if this payment is late.
 // The fee is calculated even when the debt is not overdue yet so the client can
 // show the "if late" total before the user confirms.
-const lateChargePreview = (debt, options = {}) => {
+const calculateLateCharge = (debt, options = {}) => {
   const policy = policyForDebt(debt);
   const remaining = Math.max(0, Number(debt.remainingAmount || 0));
   const requested =
@@ -1463,7 +1491,7 @@ app.post('/api/debts', async (req, res) => {
       );
     }
     await connection.commit();
-    await syncCurrentMonthPaymentStatus(debtorId);
+    await syncScheduledPayment(debtorId);
     const [rows] = await pool.query('SELECT * FROM debt_details WHERE debtID = ?', [debtId]);
     const debt = rows[0];
     res.status(201).json({
@@ -1483,7 +1511,7 @@ app.get('/api/debts', async (req, res) => {
   try {
     const debtorId = toDebtorId(req.query.debtorID);
     if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
-    await syncCurrentMonthPaymentStatus(debtorId);
+    await syncScheduledPayment(debtorId);
     const [rows] = await pool.query(
       'SELECT * FROM debt_details WHERE debtorID = ? AND status <> ? ORDER BY created_at DESC',
       [debtorId, 'deleted']
@@ -1527,7 +1555,7 @@ app.get('/api/debts', async (req, res) => {
           currentPaymentStatus: months[currentKey] ?? null,
           paymentStatusByMonth: months,
           paymentDatesByMonth: paymentDatesByMonth.get(debt.debtID) || {},
-          latePreview: lateChargePreview(debt),
+          latePreview: calculateLateCharge(debt),
           freeOption: freeOptionForDebt(debt),
         };
       }),
@@ -1550,7 +1578,7 @@ app.get('/api/debts/:id', async (req, res) => {
     res.json({
       debt: {
         ...debt,
-        latePreview: lateChargePreview(debt),
+        latePreview: calculateLateCharge(debt),
         freeOption: freeOptionForDebt(debt),
       },
     });
@@ -1764,14 +1792,14 @@ const updateDebt = async (req, res) => {
 
     await connection.query(`UPDATE debts SET ${sets.join(', ')} WHERE debtID = ?`, [...vals, debtId]);
     await connection.commit();
-    await syncCurrentMonthPaymentStatus(debtorId);
+    await syncScheduledPayment(debtorId);
 
     const [updated] = await pool.query('SELECT * FROM debt_details WHERE debtID = ?', [debtId]);
     const debt = updated[0];
     res.json({
       debt: {
         ...debt,
-        latePreview: lateChargePreview(debt),
+        latePreview: calculateLateCharge(debt),
         freeOption: freeOptionForDebt(debt),
       },
     });
@@ -1892,7 +1920,7 @@ app.post('/api/debts/:id/payments', async (req, res) => {
       [debtId]
     );
 
-    const preview = lateChargePreview(debt, { amount, paymentDate });
+    const preview = calculateLateCharge(debt, { amount, paymentDate });
     const late = preview.isLate;
     const penalty = late ? preview.lateFee : 0;
     const totalAmount = round2(amount + penalty);
@@ -1930,7 +1958,7 @@ app.post('/api/debts/:id/payments', async (req, res) => {
         ...debt,
         remainingAmount: remaining,
         status,
-        latePreview: lateChargePreview({ ...debt, remainingAmount: remaining, status }),
+        latePreview: calculateLateCharge({ ...debt, remainingAmount: remaining, status }),
       },
       history,
       payment: {
@@ -2040,15 +2068,8 @@ app.get('/api/dti', async (req, res) => {
     // DTI uses gross monthly income and total monthly debt payments.
     // The income-after-expenses and afterDebtPayments figures are budget views.
     const { paidThisMonth, incomeAfterExpenses, afterDebtPayments } = await incomeAfterExpensesFor(debtorId, income, expenses);
-    const dti = income > 0
-      ? Math.round((totalMonthlyDebt / income) * 10000) / 100
-      : totalMonthlyDebt > 0 ? 100 : 0;
+    const { dti, level } = calculateDTI(income, totalMonthlyDebt);
     const available = afterDebtPayments - remainingMonthlyDebt;
-    // Malaysian DTI bands:
-    // 35% and below = Healthy, 36%-49% = Caution, 50% and above = High Risk.
-    let level = 'Healthy';
-    if (dti >= 50) level = 'High Risk';
-    else if (dti > 35) level = 'Caution';
     res.json({
       dti,
       level,
@@ -2074,8 +2095,7 @@ app.get('/api/priority', async (req, res) => {
       'SELECT * FROM debt_details WHERE debtorID = ? AND status = ? ORDER BY interestRate DESC, remainingAmount ASC',
       [debtorId, 'active']
     );
-    const avalanche = [...debts].sort((a, b) => Number(b.interestRate) - Number(a.interestRate) || Number(a.remainingAmount) - Number(b.remainingAmount));
-    const snowball = [...debts].sort((a, b) => Number(a.remainingAmount) - Number(b.remainingAmount) || Number(b.interestRate) - Number(a.interestRate));
+    const { avalanche, snowball } = calculatePaymentPriority(debts);
     res.json({ avalanche, snowball });
   } catch (err) {
     serverError(res, err);
@@ -2089,7 +2109,7 @@ app.get('/api/reminders', async (req, res) => {
     if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
     const today = new Date();
     today.setHours(0, 0, 0, 0);
-    await syncCurrentMonthPaymentStatus(debtorId);
+    await syncScheduledPayment(debtorId);
     const [debts] = await pool.query(
       'SELECT * FROM debt_details WHERE debtorID = ? AND status = ? ORDER BY dueDate ASC',
       [debtorId, 'active']
@@ -2137,7 +2157,7 @@ app.get('/api/reminders', async (req, res) => {
           days,
           overdue,
           due_soon: dueSoon,
-          latePreview: lateChargePreview(d),
+          latePreview: calculateLateCharge(d),
         };
       })
       .filter(Boolean);
