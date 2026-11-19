@@ -15,6 +15,8 @@
 - `migrations/008_add_ptptn_study_end_date.sql` — added PTPTN study end date.
 - `migrations/009_payments_pending_schedule.sql` — allows pending/overdue rows
   to have no payment date/time and adds `scheduledDate`.
+- `migrations/010_rename_bnpl_view_column.sql` — exposes the BNPL provider as
+  `bnplType` in the `debt_details` view.
 
 The hosted database is upgraded automatically on startup when
 `DB_AUTO_MIGRATE=true` is set on Render.
@@ -46,7 +48,7 @@ Run `schema.sql` against an empty database, then start the API.
 - `debt_ptptn` contains PTPTN-only fields.
 - `debt_bnpl` contains BNPL-only fields plus the numeric `lateCharge`.
 - `debt_details` is a read-only view used by the API to expose `debtType`,
-  `bnplProvider`, `lateCharge` and `penalty` without storing the type/provider
+  `bnplType`, `lateCharge` and `penalty` without storing the type/provider
   in `debts`.
 
 The API always writes `lateCharge` and `penalty` from `DEBT_POLICIES`

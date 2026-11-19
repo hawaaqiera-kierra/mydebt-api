@@ -14,7 +14,7 @@
  * Debt inheritance:
  * - `debts` stores shared columns only.
  * - `debt_ptptn` / `debt_bnpl` store type-specific columns.
- * - Reads use the `debt_details` view, which derives debtType + bnplProvider.
+ * - Reads use the `debt_details` view, which derives debtType + bnplType.
  */
 require('dotenv').config();
 const fs = require('fs');
@@ -366,7 +366,7 @@ async function applyPenaltyInheritanceFix(connection) {
       d.status,
       d.penalty,
       d.created_at,
-      bn.bnplType AS bnplProvider,
+      bn.bnplType AS bnplType,
       bn.lateCharge,
       pt.institutionName,
       pt.studyLevel,
@@ -680,7 +680,7 @@ const DEFAULT_POLICY = {
 };
 const policyFor = (debtType, provider) =>
   debtType === 'PTPTN' ? DEBT_POLICIES.PTPTN : DEBT_POLICIES[provider] || null;
-const policyForDebt = (debt) => policyFor(debt.debtType, debt.bnplProvider) || DEFAULT_POLICY;
+const policyForDebt = (debt) => policyFor(debt.debtType, debt.bnplType) || DEFAULT_POLICY;
 
 const durationOptionsFor = (debtType, provider) => {
   const policy = policyFor(debtType, provider);
@@ -730,7 +730,7 @@ const freeOptionForDebt = (debt) => {
 
   const planFree =
     Array.isArray(policy.freeDurations) && policy.freeDurations.includes(Number(debt.installmentDuration));
-  const atomeFree = debt.bnplProvider === 'Atome';
+  const atomeFree = debt.bnplType === 'Atome';
   return {
     eligible: planFree || atomeFree,
     deadline: null,
@@ -1331,7 +1331,7 @@ app.post('/api/debts', async (req, res) => {
 
     const name = String(req.body.debtName || '').trim();
     const debtType = ['PTPTN', 'BNPL'].includes(req.body.debtType) ? req.body.debtType : 'BNPL';
-    const bnplProvider = req.body.bnplType ? String(req.body.bnplType) : (debtType === 'BNPL' ? 'SPayLater' : null);
+    const bnplType = req.body.bnplType ? String(req.body.bnplType) : (debtType === 'BNPL' ? 'SPayLater' : null);
     const principalAmount = toAmount(req.body.principalAmount);
     const initialRemaining = req.body.remainingAmount === undefined ? principalAmount : toAmount(req.body.remainingAmount);
     let monthlyInstallment =
@@ -1355,10 +1355,10 @@ app.post('/api/debts', async (req, res) => {
     if (!Number.isInteger(installmentDuration) || installmentDuration < 1 || installmentDuration > 600) {
       return res.status(400).json({ error: 'Duration must be between 1 and 600 months.' });
     }
-    if (!isDurationAllowed(debtType, bnplProvider, installmentDuration)) {
-      const options = durationOptionsFor(debtType, bnplProvider) || [];
+    if (!isDurationAllowed(debtType, bnplType, installmentDuration)) {
+      const options = durationOptionsFor(debtType, bnplType) || [];
       return res.status(400).json({
-        error: `This installment duration is not available for ${debtType === 'PTPTN' ? 'PTPTN' : bnplProvider}.`,
+        error: `This installment duration is not available for ${debtType === 'PTPTN' ? 'PTPTN' : bnplType}.`,
         code: 'INVALID_DURATION',
         allowedDurations: options,
       });
@@ -1388,11 +1388,11 @@ app.post('/api/debts', async (req, res) => {
       if (institutionName.length > 120) return res.status(400).json({ error: 'Institution name must be 120 characters or fewer.' });
       if (studyLevel.length > 60) return res.status(400).json({ error: 'Study level must be 60 characters or fewer.' });
     }
-    if (debtType === 'BNPL' && !isValidProvider(bnplProvider)) return res.status(400).json({ error: 'Please choose a valid BNPL provider.' });
+    if (debtType === 'BNPL' && !isValidProvider(bnplType)) return res.status(400).json({ error: 'Please choose a valid BNPL provider.' });
 
-    const policy = policyFor(debtType, bnplProvider);
+    const policy = policyFor(debtType, bnplType);
     if (!policy) return res.status(400).json({ error: 'No policy is configured for this debt type.' });
-    const interestRate = rateForPlan(debtType, bnplProvider, installmentDuration);
+    const interestRate = rateForPlan(debtType, bnplType, installmentDuration);
 
     // If the client leaves the monthly payment blank, the backend calculates
     // it from the principal, duration and provider interest rate.
@@ -1436,7 +1436,7 @@ app.post('/api/debts', async (req, res) => {
     }
 
     await connection.beginTransaction();
-    // debtType and bnplProvider live in the subtype tables, not in debts.
+    // debtType and bnplType live in the subtype tables, not in debts.
     const [result] = await connection.query(
       `INSERT INTO debts (debtorID, debtName, principalAmount, remainingAmount, interestRate, monthlyInstallment, startDate, dueDate, reminderDaysBefore, installmentDuration, notes, status, penalty)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
@@ -1444,10 +1444,10 @@ app.post('/api/debts', async (req, res) => {
     );
     const debtId = result.insertId;
     if (debtType === 'BNPL') {
-      const lateValues = bnplPolicyValues(bnplProvider);
+      const lateValues = bnplPolicyValues(bnplType);
       await connection.query(
         'INSERT INTO debt_bnpl (debtID, bnplType, lateCharge) VALUES (?, ?, ?)',
-        [debtId, bnplProvider, lateValues.lateCharge]
+        [debtId, bnplType, lateValues.lateCharge]
       );
     } else {
       await connection.query(
@@ -1638,7 +1638,7 @@ const updateDebt = async (req, res) => {
       if (!Number.isInteger(months) || months < 1 || months > 600) {
         return res.status(400).json({ error: 'Duration must be between 1 and 600 months.' });
       }
-      const provider = provided('bnplType') ? String(req.body.bnplType) : current.bnplProvider;
+      const provider = provided('bnplType') ? String(req.body.bnplType) : current.bnplType;
       if (!isDurationAllowed(debtType, provider, months)) {
         return res.status(400).json({
           error: `This installment duration is not available for ${debtType === 'PTPTN' ? 'PTPTN' : provider}.`,
@@ -1659,7 +1659,7 @@ const updateDebt = async (req, res) => {
     // failures never leave a transaction hanging.
     let subtype;
     if (debtType === 'BNPL') {
-      const provider = provided('bnplType') ? String(req.body.bnplType) : current.bnplProvider || 'SPayLater';
+      const provider = provided('bnplType') ? String(req.body.bnplType) : current.bnplType || 'SPayLater';
       if (!isValidProvider(provider)) return res.status(400).json({ error: 'Please choose a valid BNPL provider.' });
       subtype = {
         type: 'BNPL',
@@ -1845,7 +1845,7 @@ app.post('/api/debts/:id/payments', async (req, res) => {
     const debt = rows[0];
     // Add the inherited type/provider fields needed for the late-fee policy.
     const [typeRows] = await connection.query(
-      'SELECT debtType, bnplProvider, lateCharge FROM debt_details WHERE debtID = ? LIMIT 1',
+      'SELECT debtType, bnplType, lateCharge FROM debt_details WHERE debtID = ? LIMIT 1',
       [debtId]
     );
     Object.assign(debt, typeRows[0] || {});
@@ -2161,7 +2161,7 @@ app.get('/api/calendar', async (req, res) => {
     today.setHours(0, 0, 0, 0);
     const currentMonthIndex = today.getFullYear() * 12 + today.getMonth();
     const [debts] = await pool.query(
-      `SELECT debtID, debtName, debtType, bnplProvider, monthlyInstallment,
+      `SELECT debtID, debtName, debtType, bnplType, monthlyInstallment,
               remainingAmount, dueDate, reminderDaysBefore, startDate, created_at
          FROM debt_details
         WHERE debtorID = ? AND status = 'active'`,
@@ -2241,7 +2241,7 @@ app.get('/api/calendar', async (req, res) => {
           debtID: debt.debtID,
           debtName: debt.debtName,
           debtType: debt.debtType,
-          bnplProvider: debt.bnplProvider,
+          bnplType: debt.bnplType,
           day,
           date: formatDate(dueDate),
           amount: Number(debt.monthlyInstallment || 0),
@@ -2336,7 +2336,7 @@ app.get('/api/calculator', async (req, res) => {
     const debtorId = toDebtorId(req.query.debtorID);
     if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
     const debtType = req.query.debtType === 'PTPTN' ? 'PTPTN' : 'BNPL';
-    const bnplProvider = req.query.bnplType ? String(req.query.bnplType) : 'SPayLater';
+    const bnplType = req.query.bnplType ? String(req.query.bnplType) : 'SPayLater';
     const principalAmount = toAmount(req.query.principalAmount ?? req.query.amount);
     const months = Number(req.query.installmentDuration ?? req.query.months);
     const studyEndDate = req.query.studyEndDate ? String(req.query.studyEndDate) : null;
@@ -2358,15 +2358,15 @@ app.get('/api/calculator', async (req, res) => {
     if (!Number.isInteger(months) || months < 1 || months > 600) {
       return res.status(400).json({ error: 'Duration must be between 1 and 600 months.' });
     }
-    if (!isDurationAllowed(debtType, bnplProvider, months)) {
+    if (!isDurationAllowed(debtType, bnplType, months)) {
       return res.status(400).json({
-        error: `This installment duration is not available for ${debtType === 'PTPTN' ? 'PTPTN' : bnplProvider}.`,
+        error: `This installment duration is not available for ${debtType === 'PTPTN' ? 'PTPTN' : bnplType}.`,
         code: 'INVALID_DURATION',
       });
     }
-    const policy = policyFor(debtType, bnplProvider);
+    const policy = policyFor(debtType, bnplType);
     if (!policy) return res.status(400).json({ error: 'No policy is configured for this debt type.' });
-    const planRate = rateForPlan(debtType, bnplProvider, months);
+    const planRate = rateForPlan(debtType, bnplType, months);
 
     let newInst = rawMonthly;
     if (newInst === null) {
