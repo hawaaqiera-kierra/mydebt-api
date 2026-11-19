@@ -149,7 +149,7 @@ async function applyPtptnStudyEndDate(connection) {
  */
 async function applyPaymentScheduleFix(connection) {
   const [columns] = await connection.query(
-    `SELECT COLUMN_NAME, IS_NULLABLE
+    `SELECT COLUMN_NAME, IS_NULLABLE, COLUMN_DEFAULT
        FROM information_schema.COLUMNS
       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'payments'`
   );
@@ -166,6 +166,13 @@ async function applyPaymentScheduleFix(connection) {
   if (dateColumn?.IS_NULLABLE === 'NO' || timeColumn?.IS_NULLABLE === 'NO') {
     await connection.query(
       'ALTER TABLE payments MODIFY paymentDate date NULL, MODIFY paymentTime time NULL'
+    );
+  }
+  const statusColumn = byName.get('paymentStatus');
+  const statusDefault = String(statusColumn?.COLUMN_DEFAULT ?? '').replace(/^'+|'+$/g, '');
+  if (statusColumn && statusDefault !== 'pending') {
+    await connection.query(
+      "ALTER TABLE payments MODIFY paymentStatus varchar(20) NOT NULL DEFAULT 'pending'"
     );
   }
   await connection.query(

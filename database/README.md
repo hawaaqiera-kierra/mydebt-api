@@ -17,6 +17,8 @@
   to have no payment date/time and adds `scheduledDate`.
 - `migrations/010_rename_bnpl_view_column.sql` — exposes the BNPL provider as
   `bnplType` in the `debt_details` view.
+- `migrations/011_payment_status_default_pending.sql` — makes `pending` the
+  default status for new payment rows.
 
 The hosted database is upgraded automatically on startup when
 `DB_AUTO_MIGRATE=true` is set on Render.

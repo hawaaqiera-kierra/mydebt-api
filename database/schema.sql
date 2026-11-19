@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS payments (
   paymentDate date NULL,
   paymentTime time NULL,
   scheduledDate date DEFAULT NULL,
-  paymentStatus varchar(20) NOT NULL DEFAULT 'completed',
+  paymentStatus varchar(20) NOT NULL DEFAULT 'pending',
   PRIMARY KEY (paymentID),
   KEY debtID (debtID),
   CONSTRAINT payments_ibfk_1 FOREIGN KEY (debtID) REFERENCES debts (debtID) ON DELETE CASCADE
