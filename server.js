@@ -21,17 +21,13 @@ const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const cors = require('cors');
-const bcrypt = require('bcryptjs');
-const mysql = require('mysql2/promise');
-const crypto = require('crypto');
 const {
   EMAIL_MODE,
   EMAIL_CONFIGURED,
   checkBrevoCredentials,
   getBrevoCredentialStatus,
-  sendVerificationCodeEmail,
-  sendPasswordResetEmail,
 } = require('./email');
+const { mysql, dbConfig, sslConfig, pool } = require('./src/config/db');
 const app = express();
 app.use(cors());
 app.use(express.json());
@@ -51,35 +47,6 @@ function logEmailFailure(label, error) {
     error?.message || error
   );
 }
-
-const useSsl = String(process.env.DB_SSL || '').toLowerCase() === 'true';
-const sslCa = process.env.DB_SSL_CA
-  ? process.env.DB_SSL_CA.replace(/\\n/g, '\n')
-  : undefined;
-const sslConfig = useSsl
-  ? {
-      minVersion: 'TLSv1.2',
-      ...(sslCa ? { ca: sslCa } : {}),
-    }
-  : undefined;
-
-const dbConfig = {
-  host: process.env.DB_HOST,
-  port: Number(process.env.DB_PORT) || 3306,
-  user: process.env.DB_USER,
-  password: process.env.DB_PASSWORD,
-  database: process.env.DB_NAME,
-};
-
-const pool = mysql.createPool({
-  ...dbConfig,
-  waitForConnections: true,
-  connectionLimit: 10,
-  maxIdle: 5,
-  idleTimeout: 60000,
-  enableKeepAlive: true,
-  ...(sslConfig ? { ssl: sslConfig } : {}),
-});
 
 /**
  * Optional first-deploy helper. When DB_AUTO_MIGRATE=true, the API creates the
@@ -385,11 +352,6 @@ async function applyPenaltyInheritanceFix(connection) {
 }
 
 // ---------- Helpers ----------
-const isEmail = (v) => typeof v === 'string' && /^\S+@\S+\.\S+$/.test(v);
-const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
-
-/** Creates a 4-digit verification/reset code, e.g. "0042". */
-const makeCode = () => String(crypto.randomInt(0, 10000)).padStart(4, '0');
 const toDebtorId = (v) => {
   const n = Number(v);
   return Number.isInteger(n) && n > 0 ? n : null;
@@ -650,12 +612,6 @@ const incomeAfterExpensesFor = async (debtorId, income, expenses) => {
   return { paidThisMonth, incomeAfterExpenses, afterDebtPayments };
 };
 
-// In-memory verification/reset codes, keyed by email.
-// Codes expire after 10 minutes; resend is limited to once every 30 seconds.
-const pending = new Map();
-const CODE_TTL_MS = 10 * 60 * 1000;
-const RESEND_COOLDOWN_MS = 30 * 1000;
-
 const round2 = (n) => Math.round(n * 100) / 100;
 
 // Debt policies owned by the backend. The client never chooses the rate.
@@ -864,11 +820,6 @@ const debtNumbersError = (principal, monthly, duration, annualRate) => {
 };
 
 
-setInterval(() => {
-  const now = Date.now();
-  for (const [email, p] of pending) if (p.expiresAt < now) pending.delete(email);
-}, 60 * 1000);
-
 app.get('/api/health', async (req, res) => {
   try {
     await pool.query('SELECT 1');
@@ -929,399 +880,8 @@ app.get('/api/health', async (req, res) => {
   }
 });
 
-// ---------- Register + verify ----------
-app.post('/api/register', async (req, res) => {
-  try {
-    const debtorName = String(req.body.debtorName || '').trim();
-    const debtorEmail = String(req.body.debtorEmail || '').trim().toLowerCase();
-    const debtorPassword = String(req.body.debtorPassword || '');
-
-    if (!debtorName) return res.status(400).json({ error: 'Please enter your full name.' });
-    if (debtorName.length > 100) return res.status(400).json({ error: 'Full name must be 100 characters or fewer.' });
-    if (!isEmail(debtorEmail) || debtorEmail.length > 120) {
-      return res.status(400).json({ error: 'Please enter a valid email address.' });
-    }
-    if (debtorPassword.length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters.' });
-
-    const [existing] = await pool.query('SELECT debtorID FROM debtor WHERE debtorEmail = ?', [debtorEmail]);
-    if (existing.length > 0) return res.status(409).json({ error: 'An account with this email already exists.' });
-
-    const old = pending.get(debtorEmail);
-    if (old && Date.now() - old.sentAt < RESEND_COOLDOWN_MS) {
-      return res.status(429).json({ error: 'Please wait a few seconds before requesting another code.' });
-    }
-
-    const code = makeCode();
-    pending.set(debtorEmail, {
-      debtorName,
-      hash: await bcrypt.hash(debtorPassword, 10),
-      codeHash: sha256(code),
-      attempts: 0,
-      expiresAt: Date.now() + CODE_TTL_MS,
-      sentAt: Date.now(),
-    });
-
-    if (EMAIL_MODE === 'email') {
-      try {
-        await sendVerificationCodeEmail(debtorEmail, code, 10);
-      } catch (emailError) {
-        pending.delete(debtorEmail);
-        logEmailFailure('Verification email failed', emailError);
-        return res.status(502).json({
-          error: emailFailureMessage('verification'),
-          code: 'EMAIL_SEND_FAILED',
-        });
-      }
-      return res.json({ ok: true, delivery: 'email' });
-    }
-
-    // Local mode: no email is sent. The code goes back to the app and is
-    // shown as a device notification / on-screen fallback.
-    console.log(`[DEMO] signup code for ${debtorEmail}: ${code}`);
-    res.json({ ok: true, delivery: 'device', devCode: code });
-  } catch (err) {
-    serverError(res, err);
-  }
-});
-
-app.post('/api/register/verify', async (req, res) => {
-  try {
-    const debtorEmail = String(req.body.debtorEmail || '').trim().toLowerCase();
-    const code = String(req.body.code || '').trim();
-    const invalid = () => res.status(400).json({ error: 'Invalid or expired code.' });
-
-    if (!debtorEmail || !/^\d{4}$/.test(code)) return invalid();
-
-    const p = pending.get(debtorEmail);
-    if (!p || p.expiresAt < Date.now()) {
-      pending.delete(debtorEmail);
-      return invalid();
-    }
-
-    if (p.attempts >= 5) {
-      pending.delete(debtorEmail);
-      return res.status(429).json({ error: 'Too many wrong attempts. Please register again.' });
-    }
-
-    if (sha256(code) !== p.codeHash) {
-      p.attempts += 1;
-      return invalid();
-    }
-
-    let result;
-    try {
-      [result] = await pool.query(
-        'INSERT INTO debtor (debtorName, debtorEmail, debtorPassword) VALUES (?, ?, ?)',
-        [p.debtorName, debtorEmail, p.hash]
-      );
-    } catch (e) {
-      if (e.code === 'ER_DUP_ENTRY') {
-        pending.delete(debtorEmail);
-        return res.status(409).json({ error: 'An account with this email already exists.' });
-      }
-      throw e;
-    }
-    pending.delete(debtorEmail);
-
-    res.status(201).json({
-      user: {
-        debtorID: result.insertId,
-        debtorName: p.debtorName,
-        debtorEmail,
-        monthlyIncome: null,
-        monthlyExpenses: null,
-      },
-    });
-  } catch (err) {
-    serverError(res, err);
-  }
-});
-
-app.post('/api/register/resend', async (req, res) => {
-  try {
-    const debtorEmail = String(req.body.debtorEmail || '').trim().toLowerCase();
-    const p = pending.get(debtorEmail);
-    if (!p || p.expiresAt < Date.now()) {
-      pending.delete(debtorEmail);
-      return res.status(400).json({ error: 'Session expired. Please register again.' });
-    }
-    if (Date.now() - p.sentAt < RESEND_COOLDOWN_MS) {
-      return res.status(429).json({ error: 'Please wait a few seconds before requesting another code.' });
-    }
-
-    const code = makeCode();
-    if (EMAIL_MODE === 'email') {
-      try {
-        await sendVerificationCodeEmail(debtorEmail, code, 10);
-      } catch (emailError) {
-        logEmailFailure('Verification email resend failed', emailError);
-        return res.status(502).json({
-          error: emailFailureMessage('verification'),
-          code: 'EMAIL_SEND_FAILED',
-        });
-      }
-    } else {
-      console.log(`[DEMO] resend code for ${debtorEmail}: ${code}`);
-    }
-
-    p.codeHash = sha256(code);
-    p.attempts = 0;
-    p.sentAt = Date.now();
-    p.expiresAt = Date.now() + CODE_TTL_MS;
-
-    res.json(
-      EMAIL_MODE === 'email'
-        ? { ok: true, delivery: 'email' }
-        : { ok: true, delivery: 'device', devCode: code }
-    );
-  } catch (err) {
-    serverError(res, err);
-  }
-});
-
-// ---------- Log in ----------
-app.post('/api/login', async (req, res) => {
-  try {
-    const debtorEmail = String(req.body.debtorEmail || '').trim().toLowerCase();
-    const debtorPassword = String(req.body.debtorPassword || '');
-
-    if (!debtorEmail || !debtorPassword) return res.status(400).json({ error: 'Please enter your email and password.' });
-
-    const [rows] = await pool.query(
-      `SELECT debtorID, debtorName, debtorEmail, debtorPassword,
-              monthlyIncome, monthlyExpenses
-         FROM debtor WHERE debtorEmail = ?`,
-      [debtorEmail]
-    );
-    const user = rows[0];
-
-    const ok = user && (await bcrypt.compare(debtorPassword, user.debtorPassword));
-    if (!ok) return res.status(401).json({ error: 'Incorrect email or password.' });
-
-    res.json({
-      user: {
-        debtorID: user.debtorID,
-        debtorName: user.debtorName,
-        debtorEmail: user.debtorEmail,
-        monthlyIncome: user.monthlyIncome,
-        monthlyExpenses: user.monthlyExpenses,
-      },
-    });
-  } catch (err) {
-    serverError(res, err);
-  }
-});
-
-// ---------- Forgot / reset password ----------
-app.post('/api/forgot-password', async (req, res) => {
-  try {
-    const debtorEmail = String(req.body.debtorEmail || '').trim().toLowerCase();
-    if (!isEmail(debtorEmail)) return res.status(400).json({ error: 'Please enter a valid email address.' });
-
-    const [rows] = await pool.query('SELECT debtorID FROM debtor WHERE debtorEmail = ?', [debtorEmail]);
-    let devCode;
-
-    if (rows.length) {
-      const code = makeCode();
-      await pool.query(
-        `UPDATE debtor
-            SET reset_token = ?,
-                reset_expires = DATE_ADD(NOW(), INTERVAL 30 MINUTE),
-                reset_attempts = 0
-          WHERE debtorID = ?`,
-        [sha256(code), rows[0].debtorID]
-      );
-
-      if (EMAIL_MODE === 'email') {
-        try {
-          await sendPasswordResetEmail(debtorEmail, code, 30);
-        } catch (emailError) {
-          await pool.query(
-            'UPDATE debtor SET reset_token = NULL, reset_expires = NULL, reset_attempts = 0 WHERE debtorID = ?',
-            [rows[0].debtorID]
-          );
-          logEmailFailure('Password reset email failed', emailError);
-          return res.status(502).json({
-            error: emailFailureMessage('reset'),
-            code: 'EMAIL_SEND_FAILED',
-          });
-        }
-      } else {
-        console.log(`[DEMO] reset code for ${debtorEmail}: ${code}`);
-        devCode = code;
-      }
-    }
-
-    res.json(
-      EMAIL_MODE === 'email'
-        ? { ok: true, delivery: 'email' }
-        : { ok: true, delivery: 'device', devCode }
-    );
-  } catch (err) {
-    serverError(res, err);
-  }
-});
-
-app.post('/api/reset-password/verify', async (req, res) => {
-  try {
-    const debtorEmail = String(req.body.debtorEmail || '').trim().toLowerCase();
-    const code = String(req.body.code || '').trim();
-    const invalid = () => res.status(400).json({ error: 'Invalid or expired code.' });
-
-    if (!debtorEmail || !/^\d{4}$/.test(code)) return invalid();
-
-    const [rows] = await pool.query(
-      `SELECT debtorID, reset_token, reset_attempts
-         FROM debtor
-        WHERE debtorEmail = ? AND reset_token IS NOT NULL AND reset_expires > NOW()`,
-      [debtorEmail]
-    );
-    const user = rows[0];
-    if (!user || user.reset_attempts >= 5) return invalid();
-
-    if (sha256(code) !== user.reset_token) {
-      await pool.query('UPDATE debtor SET reset_attempts = reset_attempts + 1 WHERE debtorID = ?', [user.debtorID]);
-      return invalid();
-    }
-
-    res.json({ ok: true });
-  } catch (err) {
-    serverError(res, err);
-  }
-});
-
-app.post('/api/reset-password', async (req, res) => {
-  try {
-    const debtorEmail = String(req.body.debtorEmail || '').trim().toLowerCase();
-    const code = String(req.body.code || '').trim();
-    const debtorPassword = String(req.body.debtorPassword || '');
-    const invalid = () => res.status(400).json({ error: 'Invalid or expired code.' });
-
-    if (!debtorEmail || !/^\d{4}$/.test(code)) return invalid();
-    if (debtorPassword.length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters.' });
-
-    const [rows] = await pool.query(
-      `SELECT debtorID, reset_token, reset_attempts
-         FROM debtor
-        WHERE debtorEmail = ? AND reset_token IS NOT NULL AND reset_expires > NOW()`,
-      [debtorEmail]
-    );
-    const user = rows[0];
-    if (!user || user.reset_attempts >= 5) return invalid();
-
-    if (sha256(code) !== user.reset_token) {
-      await pool.query('UPDATE debtor SET reset_attempts = reset_attempts + 1 WHERE debtorID = ?', [user.debtorID]);
-      return invalid();
-    }
-
-    const hash = await bcrypt.hash(debtorPassword, 10);
-    await pool.query(
-      `UPDATE debtor
-          SET debtorPassword = ?, reset_token = NULL, reset_expires = NULL, reset_attempts = 0
-        WHERE debtorID = ?`,
-      [hash, user.debtorID]
-    );
-    res.json({ ok: true });
-  } catch (err) {
-    serverError(res, err);
-  }
-});
-
-// ---------- Profile ----------
-app.post('/api/profile', async (req, res) => {
-  try {
-    const debtorId = toDebtorId(req.body.debtorID);
-    if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
-
-    const [rows] = await pool.query(
-      'SELECT debtorID, debtorName, debtorEmail, monthlyIncome, monthlyExpenses FROM debtor WHERE debtorID = ?',
-      [debtorId]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'Account not found.' });
-
-    res.json({ profile: rows[0] });
-  } catch (err) {
-    serverError(res, err);
-  }
-});
-
-app.post('/api/profile/update', async (req, res) => {
-  try {
-    const debtorId = toDebtorId(req.body.debtorID);
-    if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
-    if (req.body.monthlyIncome === undefined && req.body.monthlyExpenses === undefined) {
-      return res.status(400).json({ error: 'Nothing to update.' });
-    }
-
-    const rawIncome = String(req.body.monthlyIncome ?? '').replace(/,/g, '').trim();
-    const rawExpenses = String(req.body.monthlyExpenses ?? '').replace(/,/g, '').trim();
-
-    let income = null;
-    if (rawIncome !== '') {
-      income = Number(rawIncome);
-      if (!Number.isFinite(income) || income < 0 || income >= 100000000) {
-        return res.status(400).json({ error: 'Monthly income must be a valid number.' });
-      }
-    }
-
-    let expenses = null;
-    if (rawExpenses !== '') {
-      expenses = Number(rawExpenses);
-      if (!Number.isFinite(expenses) || expenses < 0 || expenses >= 100000000) {
-        return res.status(400).json({ error: 'Monthly expenses must be a valid number.' });
-      }
-    }
-
-    await pool.query('UPDATE debtor SET monthlyIncome = ?, monthlyExpenses = ? WHERE debtorID = ?', [
-      income,
-      expenses,
-      debtorId,
-    ]);
-
-    const [rows] = await pool.query(
-      'SELECT debtorID, debtorName, debtorEmail, monthlyIncome, monthlyExpenses FROM debtor WHERE debtorID = ?',
-      [debtorId]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'Account not found.' });
-
-    res.json({ profile: rows[0] });
-  } catch (err) {
-    serverError(res, err);
-  }
-});
-
-// Password changes require the current password. Forgotten passwords use the
-// 4-digit /api/forgot-password + /api/reset-password flow instead.
-app.post('/api/profile/password', async (req, res) => {
-  try {
-    const debtorId = toDebtorId(req.body.debtorID);
-    const currentPassword = String(req.body.currentPassword || '');
-    const newPassword = String(req.body.newPassword || '');
-
-    if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
-    if (!currentPassword) return res.status(400).json({ error: 'Please enter your current password.' });
-    if (newPassword.length < 8) return res.status(400).json({ error: 'New password must be at least 8 characters.' });
-
-    const [rows] = await pool.query('SELECT debtorPassword FROM debtor WHERE debtorID = ?', [debtorId]);
-    if (!rows.length) return res.status(404).json({ error: 'Account not found.' });
-
-    const matches = await bcrypt.compare(currentPassword, rows[0].debtorPassword);
-    if (!matches) {
-      return res.status(401).json({
-        error: 'Current password is incorrect. Use "Forgot password?" if you cannot remember it.',
-      });
-    }
-    if (await bcrypt.compare(newPassword, rows[0].debtorPassword)) {
-      return res.status(400).json({ error: 'Your new password must be different from the current password.' });
-    }
-
-    const hash = await bcrypt.hash(newPassword, 10);
-    await pool.query('UPDATE debtor SET debtorPassword = ? WHERE debtorID = ?', [hash, debtorId]);
-    res.json({ ok: true });
-  } catch (err) {
-    serverError(res, err);
-  }
-});
+// ---------- Authentication + profile (MVC routes) ----------
+app.use('/api', require('./src/routes/authRoutes'));
 
 // ---------- Debts ----------
 // Policies (interest rate + late fee) are owned by the backend.
