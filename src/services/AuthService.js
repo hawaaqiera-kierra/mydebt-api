@@ -34,8 +34,10 @@ function invalidCode() {
 }
 
 class AuthService {
+  #repository;
+
   constructor(repository = new DebtorRepository()) {
-    this.repository = repository;
+    this.#repository = repository;
   }
 
   async registerAccount({ debtorName, debtorEmail, debtorPassword }) {
@@ -52,7 +54,7 @@ class AuthService {
       throw new ApiError(400, 'Password must be at least 8 characters.');
     }
 
-    const existing = await this.repository.findIdByEmail(email);
+    const existing = await this.#repository.findIdByEmail(email);
     if (existing.length > 0) {
       throw new ApiError(409, 'An account with this email already exists.');
     }
@@ -108,7 +110,7 @@ class AuthService {
 
     let result;
     try {
-      result = await this.repository.createAccount(
+      result = await this.#repository.createAccount(
         registration.debtorName,
         email,
         registration.hash
@@ -174,7 +176,7 @@ class AuthService {
       throw new ApiError(400, 'Please enter your email and password.');
     }
 
-    const user = await this.repository.findForLogin(email);
+    const user = await this.#repository.findForLogin(email);
     const valid = user && (await bcrypt.compare(password, user.debtorPassword));
     if (!valid) throw new ApiError(401, 'Incorrect email or password.');
 
@@ -193,18 +195,18 @@ class AuthService {
     const email = String(debtorEmail || '').trim().toLowerCase();
     if (!isEmail(email)) throw new ApiError(400, 'Please enter a valid email address.');
 
-    const rows = await this.repository.findIdByEmail(email);
+    const rows = await this.#repository.findIdByEmail(email);
     let devCode;
     if (rows.length) {
       const debtorID = rows[0].debtorID;
       const code = makeCode();
-      await this.repository.updateResetToken(debtorID, sha256(code));
+      await this.#repository.updateResetToken(debtorID, sha256(code));
 
       if (EMAIL_MODE === 'email') {
         try {
           await sendPasswordResetEmail(email, code, 30);
         } catch (error) {
-          await this.repository.clearResetToken(debtorID);
+          await this.#repository.clearResetToken(debtorID);
           logEmailFailure('Password reset email failed', error);
           throw new ApiError(502, emailFailureMessage('reset'), 'EMAIL_SEND_FAILED');
         }
@@ -224,10 +226,10 @@ class AuthService {
     const value = String(code || '').trim();
     if (!email || !/^\d{4}$/.test(value)) throw invalidCode();
 
-    const user = await this.repository.findResetAccount(email);
+    const user = await this.#repository.findResetAccount(email);
     if (!user || user.reset_attempts >= 5) throw invalidCode();
     if (sha256(value) !== user.reset_token) {
-      await this.repository.incrementResetAttempts(user.debtorID);
+      await this.#repository.incrementResetAttempts(user.debtorID);
       throw invalidCode();
     }
     return { ok: true };
@@ -242,20 +244,20 @@ class AuthService {
       throw new ApiError(400, 'Password must be at least 8 characters.');
     }
 
-    const user = await this.repository.findResetAccount(email);
+    const user = await this.#repository.findResetAccount(email);
     if (!user || user.reset_attempts >= 5) throw invalidCode();
     if (sha256(value) !== user.reset_token) {
-      await this.repository.incrementResetAttempts(user.debtorID);
+      await this.#repository.incrementResetAttempts(user.debtorID);
       throw invalidCode();
     }
 
     const hash = await bcrypt.hash(password, 10);
-    await this.repository.updatePassword(user.debtorID, hash);
+    await this.#repository.updatePassword(user.debtorID, hash);
     return { ok: true };
   }
 
   async viewProfile(debtorID) {
-    const profile = await this.repository.getProfile(debtorID);
+    const profile = await this.#repository.getProfile(debtorID);
     if (!profile) throw new ApiError(404, 'Account not found.');
     return { profile };
   }
@@ -284,7 +286,7 @@ class AuthService {
       }
     }
 
-    await this.repository.updateFinances(debtorID, income, expenses);
+    await this.#repository.updateFinances(debtorID, income, expenses);
     return this.viewProfile(debtorID);
   }
 
@@ -296,7 +298,7 @@ class AuthService {
       throw new ApiError(400, 'New password must be at least 8 characters.');
     }
 
-    const storedHash = await this.repository.getPasswordHash(debtorID);
+    const storedHash = await this.#repository.getPasswordHash(debtorID);
     if (!storedHash) throw new ApiError(404, 'Account not found.');
 
     const matches = await bcrypt.compare(current, storedHash);
@@ -310,7 +312,7 @@ class AuthService {
       throw new ApiError(400, 'Your new password must be different from the current password.');
     }
 
-    await this.repository.updateProfilePassword(
+    await this.#repository.updateProfilePassword(
       debtorID,
       await bcrypt.hash(next, 10)
     );

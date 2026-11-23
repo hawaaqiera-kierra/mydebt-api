@@ -18,13 +18,15 @@ const sendError = (res, error) => {
 };
 
 class DebtorController {
+  #service;
+
   constructor(service = new AuthService()) {
-    this.service = service;
+    this.#service = service;
   }
 
   registerAccount = async (req, res) => {
     try {
-      const result = await this.service.registerAccount(req.body);
+      const result = await this.#service.registerAccount(req.body);
       res.json(result);
     } catch (error) {
       sendError(res, error);
@@ -33,7 +35,7 @@ class DebtorController {
 
   verifyAccount = async (req, res) => {
     try {
-      const result = await this.service.verifyAccount(req.body);
+      const result = await this.#service.verifyAccount(req.body);
       res.status(result.status).json({ user: result.user });
     } catch (error) {
       sendError(res, error);
@@ -42,7 +44,7 @@ class DebtorController {
 
   resendVerificationCode = async (req, res) => {
     try {
-      const result = await this.service.resendVerificationCode(req.body);
+      const result = await this.#service.resendVerificationCode(req.body);
       res.json(result);
     } catch (error) {
       sendError(res, error);
@@ -51,7 +53,7 @@ class DebtorController {
 
   login = async (req, res) => {
     try {
-      const result = await this.service.login(req.body);
+      const result = await this.#service.login(req.body);
       res.json(result);
     } catch (error) {
       sendError(res, error);
@@ -60,7 +62,7 @@ class DebtorController {
 
   forgotPassword = async (req, res) => {
     try {
-      const result = await this.service.forgotPassword(req.body);
+      const result = await this.#service.forgotPassword(req.body);
       res.json(result);
     } catch (error) {
       sendError(res, error);
@@ -69,7 +71,7 @@ class DebtorController {
 
   verifyResetCode = async (req, res) => {
     try {
-      const result = await this.service.verifyResetCode(req.body);
+      const result = await this.#service.verifyResetCode(req.body);
       res.json(result);
     } catch (error) {
       sendError(res, error);
@@ -78,7 +80,7 @@ class DebtorController {
 
   resetPassword = async (req, res) => {
     try {
-      const result = await this.service.resetPassword(req.body);
+      const result = await this.#service.resetPassword(req.body);
       res.json(result);
     } catch (error) {
       sendError(res, error);
@@ -89,7 +91,7 @@ class DebtorController {
     try {
       const debtorID = toDebtorId(req.body.debtorID);
       if (!debtorID) throw new ApiError(400, 'Missing debtor.');
-      const result = await this.service.viewProfile(debtorID);
+      const result = await this.#service.viewProfile(debtorID);
       res.json(result);
     } catch (error) {
       sendError(res, error);
@@ -100,7 +102,7 @@ class DebtorController {
     try {
       const debtorID = toDebtorId(req.body.debtorID);
       if (!debtorID) throw new ApiError(400, 'Missing debtor.');
-      const result = await this.service.updateFinances({
+      const result = await this.#service.updateFinances({
         debtorID,
         monthlyIncome: req.body.monthlyIncome,
         monthlyExpenses: req.body.monthlyExpenses,
@@ -115,7 +117,7 @@ class DebtorController {
     try {
       const debtorID = toDebtorId(req.body.debtorID);
       if (!debtorID) throw new ApiError(400, 'Missing debtor.');
-      const result = await this.service.updatePassword({
+      const result = await this.#service.updatePassword({
         debtorID,
         currentPassword: req.body.currentPassword,
         newPassword: req.body.newPassword,
