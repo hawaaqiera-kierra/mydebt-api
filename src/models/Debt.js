@@ -49,6 +49,59 @@ class Debt {
   get status() { return this.#status; }
   get debtType() { return this.#debtType; }
 
+  set debtName(value) {
+    const name = String(value).trim();
+    if (!name) throw new Error('Debt name cannot be empty.');
+    this.#debtName = name;
+  }
+
+  set principalAmount(value) {
+    const amount = Number(value);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error('Principal amount must be greater than 0.');
+    }
+    this.#principalAmount = amount;
+  }
+
+  set remainingAmount(value) {
+    const amount = Number(value);
+    if (!Number.isFinite(amount) || amount < 0) {
+      throw new Error('Remaining amount cannot be negative.');
+    }
+    this.#remainingAmount = amount;
+  }
+
+  set interestRate(value) {
+    const rate = Number(value);
+    if (!Number.isFinite(rate) || rate < 0) {
+      throw new Error('Interest rate cannot be negative.');
+    }
+    this.#interestRate = rate;
+  }
+
+  set monthlyInstallment(value) {
+    const amount = Number(value);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error('Monthly instalment must be greater than 0.');
+    }
+    this.#monthlyInstallment = amount;
+  }
+
+  set dueDate(value) {
+    const day = Number(value);
+    if (!Number.isInteger(day) || day < 1 || day > 31) {
+      throw new Error('Due date must be between 1 and 31.');
+    }
+    this.#dueDate = day;
+  }
+
+  set status(value) {
+    if (!['active', 'paid', 'deleted'].includes(value)) {
+      throw new Error('Invalid debt status.');
+    }
+    this.#status = value;
+  }
+
   get isActive() {
     return this.#status === 'active';
   }

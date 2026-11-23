@@ -13,6 +13,22 @@ class BNPLDebt extends Debt {
   get bnplType() { return this.#bnplType; }
   get lateCharge() { return this.#lateCharge; }
 
+  set bnplType(value) {
+    const type = String(value).trim();
+    if (!['SPayLater', 'Atome', 'GrabPayLater'].includes(type)) {
+      throw new Error('Invalid BNPL type.');
+    }
+    this.#bnplType = type;
+  }
+
+  set lateCharge(value) {
+    const amount = Number(value);
+    if (!Number.isFinite(amount) || amount < 0) {
+      throw new Error('Late charge cannot be negative.');
+    }
+    this.#lateCharge = amount;
+  }
+
   toJSON() {
     return {
       ...super.toJSON(),

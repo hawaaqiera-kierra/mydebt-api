@@ -33,6 +33,52 @@ class Payment {
   get scheduledDate() { return this.#scheduledDate; }
   get paymentStatus() { return this.#paymentStatus; }
 
+  set amount(value) {
+    const amount = Number(value);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error('Payment amount must be greater than 0.');
+    }
+    this.#amount = amount;
+  }
+
+  set paymentDate(value) {
+    if (value === null || value === undefined || value === '') {
+      this.#paymentDate = null;
+      return;
+    }
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) throw new Error('Invalid payment date.');
+    this.#paymentDate = value;
+  }
+
+  set paymentTime(value) {
+    if (value === null || value === undefined || value === '') {
+      this.#paymentTime = null;
+      return;
+    }
+    if (!/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(String(value))) {
+      throw new Error('Invalid payment time.');
+    }
+    this.#paymentTime = value;
+  }
+
+  set scheduledDate(value) {
+    if (value === null || value === undefined || value === '') {
+      this.#scheduledDate = null;
+      return;
+    }
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) throw new Error('Invalid scheduled date.');
+    this.#scheduledDate = value;
+  }
+
+  set paymentStatus(value) {
+    if (!['pending', 'overdue', 'completed'].includes(value)) {
+      throw new Error('Invalid payment status.');
+    }
+    this.#paymentStatus = value;
+  }
+
   get isCompleted() {
     return this.#paymentStatus === 'completed';
   }
