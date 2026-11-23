@@ -754,36 +754,30 @@ app.get('/api/calendar', async (req, res) => {
 
 // ---------- Report ----------
 // Payments for deleted debts are excluded from every report figure/history.
-const ReportsDAO = require('./src/repositories/ReportsDAO');
-const reportsDAO = new ReportsDAO();
+const DebtsDAO = require('./src/repositories/DebtsDAO');
+const debtsDAO = new DebtsDAO();
 
 app.get('/api/report', async (req, res) => {
   try {
     const debtorId = toDebtorId(req.query.debtorID);
     if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
-    const debts = await reportsDAO.getDebtRows(debtorId);
-    const active = debts.filter(d => d.status === 'active');
+    const report = await debtsDAO.viewReport(debtorId);
+    const active = report.debts.filter(d => d.status === 'active');
     const total = active.reduce((s, d) => s + Number(d.remainingAmount || 0), 0);
     const inst = await totalMonthlyDebtFor(debtorId);
-    const income = await reportsDAO.getIncome(debtorId);
-    const dti = income > 0
-      ? Math.round((inst / income) * 10000) / 100
+    const dti = report.income > 0
+      ? Math.round((inst / report.income) * 10000) / 100
       : inst > 0 ? 100 : 0;
-    const { paid: paidTotal, count: paymentCount } =
-      await reportsDAO.getCompletedPaymentSummary(debtorId);
-    const recent = await reportsDAO.getRecentCompletedPayments(debtorId);
-    const cleared = await reportsDAO.getClearedCount(debtorId);
-    const paymentHistory = await reportsDAO.getCompletedPaymentHistory(debtorId);
     res.json({
-      debts,
+      debts: report.debts,
       total: Math.round(total * 100) / 100,
       monthlyInst: Math.round(inst * 100) / 100,
       dti,
-      paid: paidTotal,
-      paymentsCount: paymentCount,
-      recent,
-      paymentHistory,
-      cleared
+      paid: report.paid,
+      paymentsCount: report.paymentsCount,
+      recent: report.recent,
+      paymentHistory: report.paymentHistory,
+      cleared: report.cleared,
     });
   } catch (err) {
     serverError(res, err);
