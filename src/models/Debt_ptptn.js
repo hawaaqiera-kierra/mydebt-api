@@ -1,6 +1,6 @@
 const Debt = require('./Debt');
 
-class PTPTNDebt extends Debt {
+class Debt_ptptn extends Debt {
   #institutionName;
   #studyLevel;
   #studyEndDate;
@@ -58,4 +58,4 @@ class PTPTNDebt extends Debt {
   }
 }
 
-module.exports = PTPTNDebt;
+module.exports = Debt_ptptn;

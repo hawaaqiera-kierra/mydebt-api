@@ -1,6 +1,6 @@
 const Debt = require('./Debt');
 
-class BNPLDebt extends Debt {
+class Debt_bnpl extends Debt {
   #bnplType;
   #lateCharge;
 
@@ -39,4 +39,4 @@ class BNPLDebt extends Debt {
   }
 }
 
-module.exports = BNPLDebt;
+module.exports = Debt_bnpl;
