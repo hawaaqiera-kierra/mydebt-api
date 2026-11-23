@@ -1,8 +1,8 @@
 const express = require('express');
-const AuthController = require('../controllers/AuthController');
+const DebtorController = require('../controllers/DebtorController');
 
 const router = express.Router();
-const controller = new AuthController();
+const controller = new DebtorController();
 
 router.post('/register', controller.registerAccount);
 router.post('/register/verify', controller.verifyAccount);

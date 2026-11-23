@@ -17,7 +17,7 @@ const sendError = (res, error) => {
   return res.status(500).json({ error: 'Server error. Please try again.' });
 };
 
-class AuthController {
+class DebtorController {
   constructor(service = new AuthService()) {
     this.service = service;
   }
@@ -127,4 +127,4 @@ class AuthController {
   };
 }
 
-module.exports = AuthController;
+module.exports = DebtorController;
