@@ -1,5 +1,7 @@
 const express = require('express');
 const { pool } = require('../config/db');
+const DebtsDAO = require('../repositories/DebtsDAO');
+const debtsDAO = new DebtsDAO();
 const {
   toDebtorId,
   serverError,
@@ -225,10 +227,7 @@ router.get('/debts', async (req, res) => {
     const debtorId = toDebtorId(req.query.debtorID);
     if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
     await syncScheduledPayment(debtorId);
-    const [rows] = await pool.query(
-      'SELECT * FROM debt_details WHERE debtorID = ? AND status <> ? ORDER BY created_at DESC',
-      [debtorId, 'deleted']
-    );
+    const rows = await debtsDAO.findAllByDebtor(debtorId);
     const now = new Date();
     const monthKey = (date) =>
       `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;

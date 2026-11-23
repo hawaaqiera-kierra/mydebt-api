@@ -1,5 +1,7 @@
 const express = require('express');
 const { pool } = require('../config/db');
+const PaymentsDAO = require('../repositories/PaymentsDAO');
+const paymentsDAO = new PaymentsDAO();
 const {
   toDebtorId,
   serverError,
@@ -188,10 +190,7 @@ router.get('/debts/:id/payments', async (req, res) => {
     const debtId = Number(req.params.id);
     const [rows] = await pool.query('SELECT * FROM debts WHERE debtID = ? AND debtorID = ?', [debtId, debtorId]);
     if (!rows.length) return res.status(404).json({ error: 'Debt not found.' });
-    const [history] = await pool.query(
-      'SELECT * FROM payments WHERE debtID = ? ORDER BY COALESCE(paymentDate, scheduledDate) DESC, paymentID DESC',
-      [debtId]
-    );
+    const history = await paymentsDAO.getHistory(debtId);
     res.json({ history });
   } catch (err) {
     serverError(res, err);

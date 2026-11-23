@@ -5,7 +5,7 @@ const {
   sendVerificationCodeEmail,
   sendPasswordResetEmail,
 } = require('../../email');
-const DebtorRepository = require('../repositories/DebtorRepository');
+const DebtorDAO = require('../repositories/DebtorDAO');
 const { ApiError } = require('../utils/errors');
 
 const pending = new Map();
@@ -36,7 +36,7 @@ function invalidCode() {
 class AuthService {
   #repository;
 
-  constructor(repository = new DebtorRepository()) {
+  constructor(repository = new DebtorDAO()) {
     this.#repository = repository;
   }
 

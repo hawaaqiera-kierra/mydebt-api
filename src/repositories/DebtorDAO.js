@@ -1,6 +1,6 @@
 const { pool } = require('../config/db');
 
-class DebtorRepository {
+class DebtorDAO {
   async findIdByEmail(email) {
     const [rows] = await pool.query(
       'SELECT debtorID FROM debtor WHERE debtorEmail = ?',
@@ -104,4 +104,4 @@ class DebtorRepository {
   }
 }
 
-module.exports = DebtorRepository;
+module.exports = DebtorDAO;

@@ -754,45 +754,26 @@ app.get('/api/calendar', async (req, res) => {
 
 // ---------- Report ----------
 // Payments for deleted debts are excluded from every report figure/history.
+const ReportsDAO = require('./src/repositories/ReportsDAO');
+const reportsDAO = new ReportsDAO();
+
 app.get('/api/report', async (req, res) => {
   try {
     const debtorId = toDebtorId(req.query.debtorID);
     if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
-    const [debts] = await pool.query(
-      'SELECT * FROM debt_details WHERE debtorID = ? AND status <> ? ORDER BY created_at DESC',
-      [debtorId, 'deleted']
-    );
+    const debts = await reportsDAO.getDebtRows(debtorId);
     const active = debts.filter(d => d.status === 'active');
     const total = active.reduce((s, d) => s + Number(d.remainingAmount || 0), 0);
     const inst = await totalMonthlyDebtFor(debtorId);
-    const [u] = await pool.query('SELECT monthlyIncome FROM debtor WHERE debtorID = ?', [debtorId]);
-    const income = Number(u[0]?.monthlyIncome || 0);
+    const income = await reportsDAO.getIncome(debtorId);
     const dti = income > 0
       ? Math.round((inst / income) * 10000) / 100
       : inst > 0 ? 100 : 0;
-    const [tot] = await pool.query(
-      "SELECT COALESCE(SUM(p.amount), 0) paid, COUNT(*) n FROM payments p JOIN debts d ON d.debtID = p.debtID WHERE d.debtorID = ? AND d.status <> ? AND p.paymentStatus = 'completed'",
-      [debtorId, 'deleted']
-    );
-    const paidTotal = Number(tot[0]?.paid || 0);
-    const paymentCount = Number(tot[0]?.n || 0);
-    const [recent] = await pool.query(
-      "SELECT p.paymentID, p.amount, p.paymentDate, p.debtID, d.debtName FROM payments p JOIN debts d ON d.debtID = p.debtID WHERE d.debtorID = ? AND d.status <> ? AND p.paymentStatus = 'completed' ORDER BY p.paymentDate DESC, p.paymentID DESC LIMIT 8",
-      [debtorId, 'deleted']
-    );
-    const [cleared] = await pool.query(
-      'SELECT COUNT(*) n FROM debts WHERE debtorID = ? AND status = ?',
-      [debtorId, 'paid']
-    );
-    const [paymentHistory] = await pool.query(
-      `SELECT p.paymentID, p.amount, p.paymentDate, p.debtID, d.debtName
-         FROM payments p
-         JOIN debts d ON d.debtID = p.debtID
-        WHERE d.debtorID = ? AND d.status <> ?
-          AND p.paymentStatus = 'completed'
-        ORDER BY COALESCE(p.paymentDate, p.scheduledDate) ASC, p.paymentID ASC`,
-      [debtorId, 'deleted']
-    );
+    const { paid: paidTotal, count: paymentCount } =
+      await reportsDAO.getCompletedPaymentSummary(debtorId);
+    const recent = await reportsDAO.getRecentCompletedPayments(debtorId);
+    const cleared = await reportsDAO.getClearedCount(debtorId);
+    const paymentHistory = await reportsDAO.getCompletedPaymentHistory(debtorId);
     res.json({
       debts,
       total: Math.round(total * 100) / 100,
@@ -802,7 +783,7 @@ app.get('/api/report', async (req, res) => {
       paymentsCount: paymentCount,
       recent,
       paymentHistory,
-      cleared: cleared[0].n
+      cleared
     });
   } catch (err) {
     serverError(res, err);
