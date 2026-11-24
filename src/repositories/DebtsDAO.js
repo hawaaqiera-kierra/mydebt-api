@@ -47,7 +47,7 @@ class DebtsDAO {
     return rows;
   }
 
-  async findRawDebt(debtorID, debtID, status = 'active') {
+  async findDebtRow(debtorID, debtID, status = 'active') {
     const [rows] = await pool.query(
       'SELECT * FROM debts WHERE debtID = ? AND debtorID = ? AND status = ?',
       [debtID, debtorID, status]
@@ -56,7 +56,7 @@ class DebtsDAO {
   }
 
   // Any status, including paid and deleted: used to authorise history reads.
-  async findRawDebtAny(debtorID, debtID) {
+  async findDebtRowAny(debtorID, debtID) {
     const [rows] = await pool.query(
       'SELECT * FROM debts WHERE debtID = ? AND debtorID = ? LIMIT 1',
       [debtID, debtorID]
@@ -64,7 +64,7 @@ class DebtsDAO {
     return rows[0] || null;
   }
 
-  async getPtpTn(debtID) {
+  async findPtptn(debtID) {
     const [rows] = await pool.query(
       'SELECT * FROM debt_ptptn WHERE debtID = ? LIMIT 1',
       [debtID]
@@ -121,7 +121,7 @@ class DebtsDAO {
    * Insert the parent debt row and its subtype row in one transaction.
    * Returns the new debtID.
    */
-  async createWithSubtype(debt, subtype) {
+  async createDebt(debt, subtype) {
     const connection = await pool.getConnection();
     try {
       await connection.beginTransaction();
@@ -174,7 +174,7 @@ class DebtsDAO {
    * Update the parent row and keep the subtype tables in sync in one
    * transaction. The subtype row is preserved when the type does not change.
    */
-  async updateWithSubtype(debtID, sets, values, subtype) {
+  async updateDebt(debtID, sets, values, subtype) {
     const connection = await pool.getConnection();
     try {
       await connection.beginTransaction();
@@ -229,7 +229,7 @@ class DebtsDAO {
     }
   }
 
-  async markDeleted(debtorID, debtID) {
+  async cancelDebt(debtorID, debtID) {
     const [result] = await pool.query(
       'UPDATE debts SET status = ? WHERE debtID = ? AND debtorID = ? AND status = ?',
       ['deleted', debtID, debtorID, 'active']

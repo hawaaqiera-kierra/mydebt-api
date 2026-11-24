@@ -1,4 +1,4 @@
-const express = require('express');
+﻿const express = require('express');
 const PaymentsDAO = require('../repositories/PaymentsDAO');
 const DebtsDAO = require('../repositories/DebtsDAO');
 const DebtorDAO = require('../repositories/DebtorDAO');
@@ -112,7 +112,7 @@ class PaymentsController {
       const debtorId = toDebtorId(req.query.debtorID);
       if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
       const debtId = Number(req.params.id);
-      const debt = await this.#debts.findRawDebtAny(debtorId, debtId);
+      const debt = await this.#debts.findDebtRowAny(debtorId, debtId);
       if (!debt) return res.status(404).json({ error: 'Debt not found.' });
       const history = await this.#payments.getHistory(debtId);
       res.json({ history });

@@ -310,7 +310,10 @@ class DebtorController {
       }
     }
 
-    await this.#repository.updateFinances(debtorID, income, expenses);
+    await this.#repository.updateProfile(debtorID, {
+      monthlyIncome: income,
+      monthlyExpenses: expenses,
+    });
     // Income changes the ratio, so the cached value is refreshed immediately.
     await this.#repository.recalculateDTI(debtorID);
     return this.#viewProfile(debtorID);
@@ -338,10 +341,9 @@ class DebtorController {
       throw new ApiError(400, 'Your new password must be different from the current password.');
     }
 
-    await this.#repository.updateProfilePassword(
-      debtorID,
-      await bcrypt.hash(next, 10)
-    );
+    await this.#repository.updateProfile(debtorID, {
+      passwordHash: await bcrypt.hash(next, 10),
+    });
     return { ok: true };
   }
 

@@ -1,4 +1,4 @@
-const express = require('express');
+﻿const express = require('express');
 const DebtsDAO = require('../repositories/DebtsDAO');
 const PaymentsDAO = require('../repositories/PaymentsDAO');
 const DebtorDAO = require('../repositories/DebtorDAO');
@@ -252,7 +252,7 @@ class DebtsController {
         ? { type: 'BNPL', provider: bnplType, lateCharge: bnplPolicyValues(bnplType).lateCharge }
         : { type: 'PTPTN', institutionName, studyLevel, studyEndDate };
 
-      const debtId = await this.#debts.createWithSubtype(
+      const debtId = await this.#debts.createDebt(
         {
           debtorID: debtorId,
           debtName: name,
@@ -462,7 +462,7 @@ class DebtsController {
           lateCharge: bnplPolicyValues(provider).lateCharge,
         };
       } else {
-        const existing = await this.#debts.getPtpTn(debtId);
+        const existing = await this.#debts.findPtptn(debtId);
         const institutionName = provided('institutionName')
           ? String(req.body.institutionName).trim()
           : existing?.institutionName || '';
@@ -517,7 +517,7 @@ class DebtsController {
 
       if (!sets.length) return res.status(400).json({ error: 'Nothing to update.' });
 
-      await this.#debts.updateWithSubtype(debtId, sets, vals, subtype);
+      await this.#debts.updateDebt(debtId, sets, vals, subtype);
       await this.#payments.syncScheduledPayments(debtorId);
       // Instalment changes move the ratio, so refresh it after the update.
       await this.#refreshDTI(debtorId);
@@ -540,7 +540,7 @@ class DebtsController {
       const debtorId = toDebtorId(req.body.debtorID);
       if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
       const debtId = Number(req.params.id);
-      const debt = await this.#debts.findRawDebt(debtorId, debtId, 'active');
+      const debt = await this.#debts.findDebtRow(debtorId, debtId, 'active');
       if (!debt) return res.status(404).json({ error: 'Debt not found.' });
       const startDate = parseLocalDate(debt.startDate);
       const today = new Date();
@@ -551,7 +551,7 @@ class DebtsController {
       if (elapsedDays > 3) {
         return res.status(400).json({ error: 'Debts can only be cancelled within 3 days of their start date.' });
       }
-      await this.#debts.markDeleted(debtorId, debtId);
+      await this.#debts.cancelDebt(debtorId, debtId);
       // The cancelled debt no longer counts towards the monthly commitment.
       await this.#refreshDTI(debtorId);
       res.json({ ok: true });

@@ -119,11 +119,31 @@ class DebtorDAO {
     return rows[0]?.dtiRatio ?? null;
   }
 
-  async updateFinances(debtorID, income, expenses) {
+  /**
+   * One UPDATE for every profile change. Undefined fields are left untouched,
+   * so finances and password can be saved together or independently.
+   */
+  async updateProfile(debtorID, { monthlyIncome, monthlyExpenses, passwordHash } = {}) {
+    const sets = [];
+    const values = [];
+    if (monthlyIncome !== undefined) {
+      sets.push('monthlyIncome = ?');
+      values.push(monthlyIncome);
+    }
+    if (monthlyExpenses !== undefined) {
+      sets.push('monthlyExpenses = ?');
+      values.push(monthlyExpenses);
+    }
+    if (passwordHash !== undefined) {
+      sets.push('debtorPassword = ?');
+      values.push(passwordHash);
+    }
+    if (!sets.length) return false;
     await pool.query(
-      'UPDATE debtor SET monthlyIncome = ?, monthlyExpenses = ? WHERE debtorID = ?',
-      [income, expenses, debtorID]
+      `UPDATE debtor SET ${sets.join(', ')} WHERE debtorID = ?`,
+      [...values, debtorID]
     );
+    return true;
   }
 
   async getPasswordHash(debtorID) {
@@ -132,13 +152,6 @@ class DebtorDAO {
       [debtorID]
     );
     return rows[0]?.debtorPassword ?? null;
-  }
-
-  async updateProfilePassword(debtorID, passwordHash) {
-    await pool.query(
-      'UPDATE debtor SET debtorPassword = ? WHERE debtorID = ?',
-      [passwordHash, debtorID]
-    );
   }
 }
 
