@@ -237,6 +237,18 @@ class DebtsDAO {
     return result.affectedRows > 0;
   }
 
+  /**
+   * Balance change after a payment.
+   * Lives here because it writes the debts table; the caller supplies the
+   * transaction connection so the payment row and the balance stay atomic.
+   */
+  async updateDebtBalance(connection, debtID, remainingAmount, status) {
+    await connection.query(
+      'UPDATE debts SET remainingAmount = ?, status = ? WHERE debtID = ?',
+      [remainingAmount, status, debtID]
+    );
+  }
+
   // ---------- Report ----------
 
   /**

@@ -1,5 +1,8 @@
 const { pool } = require('../config/db');
 const { DEBT_ROW_SELECT } = require('../config/queries');
+const DebtsDAO = require('./DebtsDAO');
+
+const debtsDAO = new DebtsDAO();
 
 const round2 = (n) => Math.round(n * 100) / 100;
 
@@ -297,10 +300,8 @@ class PaymentsDAO {
 
       const remaining = Math.max(0, round2(currentRemaining - amount));
       const status = remaining <= 0 ? 'paid' : 'active';
-      await connection.query(
-        'UPDATE debts SET remainingAmount = ?, status = ? WHERE debtID = ?',
-        [remaining, status, debtID]
-      );
+      // The debts table is written by DebtsDAO, inside this same transaction.
+      await debtsDAO.updateDebtBalance(connection, debtID, remaining, status);
 
       await connection.commit();
 
