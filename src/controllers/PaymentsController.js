@@ -2,41 +2,20 @@ const express = require('express');
 const { pool } = require('../config/db');
 const PaymentsDAO = require('../repositories/PaymentsDAO');
 const paymentsDAO = new PaymentsDAO();
+
 const {
   toDebtorId,
   serverError,
   isDateString,
   toAmount,
-  isValidProvider,
   dueDateInMonth,
   formatDate,
   parseLocalDate,
-  firstDueDateFor,
-  countElapsedInstallments,
-  syncScheduledPayment,
-  currentMonthDebtFor,
-  totalMonthlyDebtFor,
-  calculateDTI,
-  calculatePaymentPriority,
-  currentMonthPaidTotalFor,
-  incomeAfterExpensesFor,
   round2,
-  PTPTN_DURATIONS,
-  MONTHLY_DURATIONS,
-  DEBT_POLICIES,
-  BNPL_PROVIDERS,
-  DEFAULT_POLICY,
-  policyFor,
-  policyForDebt,
-  durationOptionsFor,
-  isDurationAllowed,
-  rateForPlan,
-  addMonths,
-  freeOptionForDebt,
-  bnplPolicyValues,
-  calculateLateCharge,
-  debtNumbersError,
-} = require('../services/domain');
+} = require('../utils/helpers');
+const { calculateLateCharge } = require('../config/policies');
+const { syncScheduledPayment } = require('../utils/scheduling');
+const { syncDTI } = require('../utils/dti');
 
 const router = express.Router();
 
@@ -145,6 +124,9 @@ router.post('/debts/:id/payments', async (req, res) => {
     await connection.query('UPDATE debts SET remainingAmount = ?, status = ? WHERE debtID = ?', [remaining, status, debtId]);
     await connection.commit();
 
+    // A paid-off debt leaves the monthly commitment, so refresh the ratio.
+    await syncDTI(debtorId);
+
     const [history] = await pool.query(
       'SELECT * FROM payments WHERE debtID = ? ORDER BY COALESCE(paymentDate, scheduledDate) DESC, paymentID DESC',
       [debtId]
@@ -197,5 +179,202 @@ router.get('/debts/:id/payments', async (req, res) => {
   }
 });
 
+// ---------- Reminders ----------
+
+router.get('/reminders', async (req, res) => {
+  try {
+    const debtorId = toDebtorId(req.query.debtorID);
+    if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    await syncScheduledPayment(debtorId);
+    const [debts] = await pool.query(
+      'SELECT * FROM debt_details WHERE debtorID = ? AND status = ? ORDER BY dueDate ASC',
+      [debtorId, 'active']
+    );
+
+    // Paid debts disappear immediately, even if the month is not over yet.
+    const [paidRows] = await pool.query(
+      `SELECT DISTINCT p.debtID
+         FROM payments p
+         JOIN debts d ON d.debtID = p.debtID
+        WHERE d.debtorID = ?
+          AND d.status <> 'deleted'
+          AND p.paymentStatus = 'completed'
+          AND YEAR(p.paymentDate) = ?
+          AND MONTH(p.paymentDate) = ?`,
+      [debtorId, today.getFullYear(), today.getMonth() + 1]
+    );
+    const paidThisMonth = new Set(paidRows.map((row) => row.debtID));
+
+    // Reminder list rules:
+    // - active debts only (paid/deleted debts are excluded above);
+    // - unpaid this calendar month;
+    // - only this month's upcoming or overdue due date, never previous months;
+    // - debts that have not started yet are ignored.
+    const reminders = debts
+      .filter(d => !paidThisMonth.has(d.debtID))
+      .map(d => {
+        const dueDay = Number(d.dueDate);
+        // Clamp to the last day of the month (e.g. due day 31 in February).
+        const dueDate = dueDateInMonth(today.getFullYear(), today.getMonth(), dueDay);
+        const startDate = parseLocalDate(d.startDate);
+        const addedDate = parseLocalDate(d.created_at);
+        const effectiveStart =
+          startDate && addedDate
+            ? startDate > addedDate ? startDate : addedDate
+            : startDate || addedDate;
+        if (effectiveStart && dueDate < effectiveStart) return null;
+
+        const days = Math.round((dueDate - today) / 86400000);
+        const overdue = days < 0;
+        const dueSoon = days >= 0 && days <= Number(d.reminderDaysBefore ?? 3);
+        return {
+          ...d,
+          next_due: formatDate(dueDate),
+          days,
+          overdue,
+          due_soon: dueSoon,
+          latePreview: calculateLateCharge(d),
+        };
+      })
+      .filter(Boolean);
+    res.json({ reminders });
+  } catch (err) {
+    serverError(res, err);
+  }
+});
+
+// ---------- Due-date calendar ----------
+
+router.get('/calendar', async (req, res) => {
+  try {
+    const debtorId = toDebtorId(req.query.debtorID);
+    if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
+
+    const now = new Date();
+    const year = Number(req.query.year) || now.getFullYear();
+    const month = Number(req.query.month) || now.getMonth() + 1;
+    if (!Number.isInteger(year) || year < 2000 || year > 2100) {
+      return res.status(400).json({ error: 'Year must be between 2000 and 2100.' });
+    }
+    if (!Number.isInteger(month) || month < 1 || month > 12) {
+      return res.status(400).json({ error: 'Month must be between 1 and 12.' });
+    }
+
+    const daysInMonth = new Date(year, month, 0).getDate();
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const currentMonthIndex = today.getFullYear() * 12 + today.getMonth();
+    const [debts] = await pool.query(
+      `SELECT debtID, debtName, debtType, bnplType, monthlyInstallment,
+              remainingAmount, dueDate, reminderDaysBefore, startDate, created_at
+         FROM debt_details
+        WHERE debtorID = ? AND status = 'active'`,
+      [debtorId]
+    );
+    const [payments] = await pool.query(
+      `SELECT p.debtID, p.amount, p.paymentDate
+         FROM payments p
+         JOIN debts d ON d.debtID = p.debtID
+        WHERE d.debtorID = ? AND d.status <> 'deleted'
+          AND p.paymentStatus = 'completed'
+          AND YEAR(p.paymentDate) = ? AND MONTH(p.paymentDate) = ?`,
+      [debtorId, year, month]
+    );
+    const [currentPayments] = await pool.query(
+      `SELECT DISTINCT p.debtID
+         FROM payments p
+         JOIN debts d ON d.debtID = p.debtID
+        WHERE d.debtorID = ? AND d.status <> 'deleted'
+          AND p.paymentStatus = 'completed'
+          AND YEAR(p.paymentDate) = ? AND MONTH(p.paymentDate) = ?`,
+      [debtorId, today.getFullYear(), today.getMonth() + 1]
+    );
+
+    const paid = new Set(payments.map((payment) => payment.debtID));
+    const paidCurrentMonth = new Set(currentPayments.map((payment) => payment.debtID));
+
+    const events = debts
+      .map((debt) => {
+        const day = Math.min(Number(debt.dueDate), daysInMonth);
+        const dueDate = new Date(year, month - 1, day);
+        const addedDate = parseLocalDate(debt.created_at);
+        const startDate = parseLocalDate(debt.startDate);
+        const effectiveStart =
+          addedDate && startDate
+            ? addedDate > startDate
+              ? addedDate
+              : startDate
+            : addedDate || startDate;
+        // Do not show a due date before the debt existed or before its start date.
+        if (effectiveStart && dueDate < effectiveStart) return null;
+
+        // Stop showing due dates once the remaining instalments are exhausted.
+        const remaining = Number(debt.remainingAmount || 0);
+        const monthly = Number(debt.monthlyInstallment || 0);
+        const paymentsLeft = monthly > 0 ? Math.max(0, Math.ceil(remaining / monthly)) : 0;
+        const startMonthIndex = effectiveStart
+          ? effectiveStart.getFullYear() * 12 + effectiveStart.getMonth()
+          : currentMonthIndex;
+        let firstPaymentMonthIndex;
+        if (paidCurrentMonth.has(debt.debtID)) {
+          firstPaymentMonthIndex = currentMonthIndex + 1;
+        } else if (startMonthIndex > currentMonthIndex) {
+          const dueThisStartMonth = new Date(
+            effectiveStart.getFullYear(),
+            effectiveStart.getMonth(),
+            Math.min(Number(debt.dueDate), new Date(effectiveStart.getFullYear(), effectiveStart.getMonth() + 1, 0).getDate())
+          );
+          firstPaymentMonthIndex =
+            dueThisStartMonth < effectiveStart ? startMonthIndex + 1 : startMonthIndex;
+        } else if (
+          effectiveStart &&
+          startMonthIndex === currentMonthIndex &&
+          day < effectiveStart.getDate()
+        ) {
+          firstPaymentMonthIndex = currentMonthIndex + 1;
+        } else {
+          firstPaymentMonthIndex = currentMonthIndex;
+        }
+        const lastPaymentMonthIndex =
+          paymentsLeft > 0 ? firstPaymentMonthIndex + paymentsLeft - 1 : -Infinity;
+        const monthIndex = year * 12 + (month - 1);
+        if (monthIndex > lastPaymentMonthIndex) return null;
+
+        const isPaid = paid.has(debt.debtID);
+        return {
+          debtID: debt.debtID,
+          debtName: debt.debtName,
+          debtType: debt.debtType,
+          bnplType: debt.bnplType,
+          day,
+          date: formatDate(dueDate),
+          amount: Number(debt.monthlyInstallment || 0),
+          remainingAmount: Number(debt.remainingAmount || 0),
+          reminderDaysBefore: Number(debt.reminderDaysBefore || 3),
+          paid: isPaid,
+          overdue: !isPaid && dueDate < today,
+        };
+      })
+      .filter((event) => event !== null)
+      .sort((a, b) => a.day - b.day);
+
+    const totalDue = events
+      .filter((event) => !event.paid)
+      .reduce((sum, event) => sum + event.amount, 0);
+
+    res.json({
+      year,
+      month,
+      daysInMonth,
+      events,
+      totalDue: round2(totalDue),
+      paidTotal: round2(payments.reduce((sum, payment) => sum + Number(payment.amount || 0), 0)),
+    });
+  } catch (err) {
+    serverError(res, err);
+  }
+});
 
 module.exports = router;

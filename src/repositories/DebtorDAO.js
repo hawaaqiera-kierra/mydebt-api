@@ -20,7 +20,7 @@ class DebtorDAO {
   async findForLogin(email) {
     const [rows] = await pool.query(
       `SELECT debtorID, debtorName, debtorEmail, debtorPassword,
-              monthlyIncome, monthlyExpenses
+              monthlyIncome, monthlyExpenses, dtiRatio
          FROM debtor WHERE debtorEmail = ?`,
       [email]
     );
@@ -75,10 +75,16 @@ class DebtorDAO {
 
   async getProfile(debtorID) {
     const [rows] = await pool.query(
-      'SELECT debtorID, debtorName, debtorEmail, monthlyIncome, monthlyExpenses FROM debtor WHERE debtorID = ?',
+      'SELECT debtorID, debtorName, debtorEmail, monthlyIncome, monthlyExpenses, dtiRatio FROM debtor WHERE debtorID = ?',
       [debtorID]
     );
     return rows[0] || null;
+  }
+
+  // Cached derived value: recalculated by utils/dti.js after every write that
+  // changes income or monthly commitments.
+  async updateDTI(debtorID, value) {
+    await pool.query('UPDATE debtor SET dtiRatio = ? WHERE debtorID = ?', [value, debtorID]);
   }
 
   async updateFinances(debtorID, income, expenses) {

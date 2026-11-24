@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS debtor (
   debtorPassword varchar(255) NOT NULL,
   monthlyIncome decimal(12,2) DEFAULT NULL,
   monthlyExpenses decimal(12,2) DEFAULT NULL,
+  dtiRatio decimal(7,2) DEFAULT NULL,
   reset_token varchar(255) DEFAULT NULL,
   reset_expires datetime DEFAULT NULL,
   reset_attempts int(11) DEFAULT 0,

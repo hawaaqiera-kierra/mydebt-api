@@ -9,13 +9,15 @@ class Debtor {
   #debtorEmail;
   #monthlyIncome;
   #monthlyExpenses;
+  #dtiRatio;
 
-  constructor({ debtorID, debtorName, debtorEmail, monthlyIncome = null, monthlyExpenses = null }) {
+  constructor({ debtorID, debtorName, debtorEmail, monthlyIncome = null, monthlyExpenses = null, dtiRatio = null }) {
     this.#debtorID = debtorID;
     this.#debtorName = debtorName;
     this.#debtorEmail = debtorEmail;
     this.#monthlyIncome = monthlyIncome;
     this.#monthlyExpenses = monthlyExpenses;
+    this.#dtiRatio = dtiRatio;
   }
 
   get debtorID() {
@@ -36,6 +38,11 @@ class Debtor {
 
   get monthlyExpenses() {
     return this.#monthlyExpenses;
+  }
+
+  // Cached derived attribute: debt instalments / income * 100.
+  get dtiRatio() {
+    return this.#dtiRatio;
   }
 
   set debtorName(value) {
@@ -74,6 +81,18 @@ class Debtor {
     this.#monthlyExpenses = amount;
   }
 
+  set dtiRatio(value) {
+    if (value === null || value === '') {
+      this.#dtiRatio = null;
+      return;
+    }
+    const ratio = Number(value);
+    if (!Number.isFinite(ratio) || ratio < 0) {
+      throw new Error('DTI ratio cannot be negative.');
+    }
+    this.#dtiRatio = ratio;
+  }
+
   get incomeAfterExpenses() {
     if (this.#monthlyIncome === null || this.#monthlyExpenses === null) return null;
     return Math.max(0, Number(this.#monthlyIncome) - Number(this.#monthlyExpenses));
@@ -86,6 +105,7 @@ class Debtor {
       debtorEmail: this.#debtorEmail,
       monthlyIncome: this.#monthlyIncome,
       monthlyExpenses: this.#monthlyExpenses,
+      dtiRatio: this.#dtiRatio,
     };
   }
 }

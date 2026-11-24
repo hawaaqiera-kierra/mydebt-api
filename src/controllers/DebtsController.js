@@ -2,25 +2,21 @@ const express = require('express');
 const { pool } = require('../config/db');
 const DebtsDAO = require('../repositories/DebtsDAO');
 const debtsDAO = new DebtsDAO();
+
 const {
   toDebtorId,
   serverError,
   isDateString,
   toAmount,
-  isValidProvider,
   dueDateInMonth,
   formatDate,
   parseLocalDate,
   firstDueDateFor,
   countElapsedInstallments,
-  syncScheduledPayment,
-  currentMonthDebtFor,
-  totalMonthlyDebtFor,
-  calculateDTI,
-  calculatePaymentPriority,
-  currentMonthPaidTotalFor,
-  incomeAfterExpensesFor,
   round2,
+  addMonths,
+} = require('../utils/helpers');
+const {
   PTPTN_DURATIONS,
   MONTHLY_DURATIONS,
   DEBT_POLICIES,
@@ -31,12 +27,21 @@ const {
   durationOptionsFor,
   isDurationAllowed,
   rateForPlan,
-  addMonths,
+  isValidProvider,
   freeOptionForDebt,
   bnplPolicyValues,
   calculateLateCharge,
   debtNumbersError,
-} = require('../services/domain');
+} = require('../config/policies');
+const { syncScheduledPayment } = require('../utils/scheduling');
+const {
+  totalMonthlyDebtFor,
+  calculateDTI,
+  calculatePaymentPriority,
+  currentMonthDebtFor,
+  incomeAfterExpensesFor,
+  syncDTI,
+} = require('../utils/dti');
 
 const router = express.Router();
 
@@ -207,6 +212,8 @@ router.post('/debts', async (req, res) => {
     }
     await connection.commit();
     await syncScheduledPayment(debtorId);
+    // A new instalment changes the monthly commitment, so refresh the ratio.
+    await syncDTI(debtorId);
     const [rows] = await pool.query('SELECT * FROM debt_details WHERE debtID = ?', [debtId]);
     const debt = rows[0];
     res.status(201).json({
@@ -505,6 +512,8 @@ const updateDebt = async (req, res) => {
     await connection.query(`UPDATE debts SET ${sets.join(', ')} WHERE debtID = ?`, [...vals, debtId]);
     await connection.commit();
     await syncScheduledPayment(debtorId);
+    // Instalment changes move the ratio, so refresh it after the update.
+    await syncDTI(debtorId);
 
     const [updated] = await pool.query('SELECT * FROM debt_details WHERE debtID = ?', [debtId]);
     const debt = updated[0];
@@ -542,16 +551,339 @@ router.delete('/debts/:id', async (req, res) => {
       : Infinity;
     if (elapsedDays > 3) return res.status(400).json({ error: 'Debts can only be cancelled within 3 days of their start date.' });
     await pool.query('UPDATE debts SET status = ? WHERE debtID = ?', ['deleted', debtId]);
+    // The cancelled debt no longer counts towards the monthly commitment.
+    await syncDTI(debtorId);
     res.json({ ok: true });
   } catch (err) {
     serverError(res, err);
   }
 });
 
+// ---------- Smart tools ----------
+
+router.post('/affordability', async (req, res) => {
+  try {
+    const debtorId = toDebtorId(req.body.debtorID);
+    if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
+    const amount = Number(req.body.amount);
+    const rate = Number(req.body.rate || 0);
+    const months = Number(req.body.months);
+    const income = Number(req.body.monthlyIncome ?? 0);
+    const expenses = Number(req.body.monthlyExpenses ?? 0);
+
+    if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: 'Amount must be greater than 0.' });
+    if (!Number.isInteger(months) || months < 1) return res.status(400).json({ error: 'Months must be at least 1.' });
+
+    const totalMonthlyDebt = await totalMonthlyDebtFor(debtorId);
+    const remainingMonthlyDebt = await currentMonthDebtFor(debtorId);
+    const { afterDebtPayments } = await incomeAfterExpensesFor(debtorId, income, expenses);
+    const newInst = (amount * (1 + (rate / 100) * (months / 12))) / months;
+    const currentMonthlyDebt = round2(totalMonthlyDebt);
+    const newMonthlyPayment = round2(newInst);
+    // Sum the amounts that are actually displayed, then round once. Do not
+    // round a separately computed raw total, which can differ by a cent.
+    const newTotalMonthlyDebt = round2(currentMonthlyDebt + newMonthlyPayment);
+    const newDti = income > 0
+      ? ((totalMonthlyDebt + newInst) / income) * 100
+      : totalMonthlyDebt + newInst > 0 ? 100 : 0;
+    const left = afterDebtPayments - remainingMonthlyDebt - newInst;
+    const available = afterDebtPayments - remainingMonthlyDebt;
+
+    let verdict, tone;
+    if (newDti >= 50) { verdict = 'Not Recommended'; tone = 'bad'; }
+    else if (newDti > 35) { verdict = 'Caution'; tone = 'warn'; }
+    else { verdict = 'Affordable'; tone = 'ok'; }
+
+    res.json({
+      verdict,
+      tone,
+      newDti: Math.round(newDti * 10) / 10,
+      newInst: newMonthlyPayment,
+      newTotalMonthlyDebt,
+      left: Math.round(left * 100) / 100,
+      available: Math.round(available * 100) / 100,
+    });
+  } catch (err) {
+    serverError(res, err);
+  }
+});
+
 /**
- * Log a payment.
- * One payment per debt per calendar month. The amount is applied to the
- * remaining balance and the late fee (if any) is calculated from policy.
+ * Current DTI.
+ *
+ * DTI = total monthly debt payments / gross monthly income * 100.
+ * Payments logged this month deliberately do NOT reduce the DTI.
+ * Bands: <=35 Healthy, 36-49 Caution, >=50 High Risk.
+ *
+ * The value is also written to debtor.dtiRatio so reports can read it directly.
  */
+router.get('/dti', async (req, res) => {
+  try {
+    const debtorId = toDebtorId(req.query.debtorID);
+    if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
+    const [u] = await pool.query('SELECT monthlyIncome, monthlyExpenses FROM debtor WHERE debtorID = ?', [debtorId]);
+    const income = Number(u[0]?.monthlyIncome || 0);
+    const expenses = Number(u[0]?.monthlyExpenses || 0);
+    const totalMonthlyDebt = await totalMonthlyDebtFor(debtorId);
+    const remainingMonthlyDebt = await currentMonthDebtFor(debtorId);
+    // DTI uses gross monthly income and total monthly debt payments.
+    // The income-after-expenses and afterDebtPayments figures are budget views.
+    const { paidThisMonth, incomeAfterExpenses, afterDebtPayments } = await incomeAfterExpensesFor(debtorId, income, expenses);
+    const { dti, level } = calculateDTI(income, totalMonthlyDebt);
+    const available = afterDebtPayments - remainingMonthlyDebt;
+    // Reading the dashboard also heals the cached column.
+    await syncDTI(debtorId);
+    res.json({
+      dti,
+      level,
+      dtiRatio: dti,
+      monthlyIncome: income,
+      monthlyExpenses: expenses,
+      paidThisMonth,
+      incomeAfterExpenses,
+      afterDebtPayments,
+      disposable: incomeAfterExpenses,
+      monthlyDebt: totalMonthlyDebt,
+      available: Math.round(available * 100) / 100,
+    });
+  } catch (err) {
+    serverError(res, err);
+  }
+});
+
+router.get('/priority', async (req, res) => {
+  try {
+    const debtorId = toDebtorId(req.query.debtorID);
+    if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
+    const [debts] = await pool.query(
+      'SELECT * FROM debt_details WHERE debtorID = ? AND status = ? ORDER BY interestRate DESC, remainingAmount ASC',
+      [debtorId, 'active']
+    );
+    const { avalanche, snowball } = calculatePaymentPriority(debts);
+    res.json({ avalanche, snowball });
+  } catch (err) {
+    serverError(res, err);
+  }
+});
+
+// ---------- Report ----------
+// Payments for deleted debts are excluded from every report figure/history.
+router.get('/report', async (req, res) => {
+  try {
+    const debtorId = toDebtorId(req.query.debtorID);
+    if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
+    const report = await debtsDAO.viewReport(debtorId);
+    const active = report.debts.filter(d => d.status === 'active');
+    const total = active.reduce((s, d) => s + Number(d.remainingAmount || 0), 0);
+    const inst = await totalMonthlyDebtFor(debtorId);
+    const dti = report.income > 0
+      ? Math.round((inst / report.income) * 10000) / 100
+      : inst > 0 ? 100 : 0;
+    res.json({
+      debts: report.debts,
+      total: Math.round(total * 100) / 100,
+      monthlyInst: Math.round(inst * 100) / 100,
+      dti,
+      paid: report.paid,
+      paymentsCount: report.paymentsCount,
+      recent: report.recent,
+      paymentHistory: report.paymentHistory,
+      cleared: report.cleared,
+    });
+  } catch (err) {
+    serverError(res, err);
+  }
+});
+
+// ---------- Calculator / Affordability ----------
+// Affordability is DTI-only: the verdict depends on the resulting DTI band,
+// not on leftover cash after hypothetical payments.
+router.get('/calculator', async (req, res) => {
+  try {
+    const debtorId = toDebtorId(req.query.debtorID);
+    if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
+    const debtType = req.query.debtType === 'PTPTN' ? 'PTPTN' : 'BNPL';
+    const bnplType = req.query.bnplType ? String(req.query.bnplType) : 'SPayLater';
+    const principalAmount = toAmount(req.query.principalAmount ?? req.query.amount);
+    const months = Number(req.query.installmentDuration ?? req.query.months);
+    const studyEndDate = req.query.studyEndDate ? String(req.query.studyEndDate) : null;
+    const rawMonthly =
+      req.query.monthlyInstallment === undefined || req.query.monthlyInstallment === ''
+        ? null
+        : toAmount(req.query.monthlyInstallment);
+
+    if (debtType === 'PTPTN' && (!studyEndDate || !isDateString(studyEndDate))) {
+      return res.status(400).json({ error: 'Please enter a valid PTPTN study end date.' });
+    }
+    if (studyEndDate && !isDateString(studyEndDate)) {
+      return res.status(400).json({ error: 'Study end date must be a valid date (YYYY-MM-DD).' });
+    }
+
+    if (!Number.isFinite(principalAmount) || principalAmount <= 0) {
+      return res.status(400).json({ error: 'Principal must be greater than 0.' });
+    }
+    if (!Number.isInteger(months) || months < 1 || months > 600) {
+      return res.status(400).json({ error: 'Duration must be between 1 and 600 months.' });
+    }
+    if (!isDurationAllowed(debtType, bnplType, months)) {
+      return res.status(400).json({
+        error: `This installment duration is not available for ${debtType === 'PTPTN' ? 'PTPTN' : bnplType}.`,
+        code: 'INVALID_DURATION',
+      });
+    }
+    const policy = policyFor(debtType, bnplType);
+    if (!policy) return res.status(400).json({ error: 'No policy is configured for this debt type.' });
+    const planRate = rateForPlan(debtType, bnplType, months);
+
+    let newInst = rawMonthly;
+    if (newInst === null) {
+      const totalWithInterest = principalAmount * (1 + (planRate / 100) * (months / 12));
+      newInst = round2(totalWithInterest / months);
+    }
+    if (!Number.isFinite(newInst) || newInst <= 0) {
+      return res.status(400).json({ error: 'Monthly payment must be greater than 0.' });
+    }
+
+    const [debtorRows] = await pool.query(
+      'SELECT monthlyIncome, monthlyExpenses FROM debtor WHERE debtorID = ?',
+      [debtorId]
+    );
+    if (!debtorRows.length) return res.status(404).json({ error: 'Account not found.' });
+
+    const income = Number(debtorRows[0].monthlyIncome || 0);
+    const expenses = Number(debtorRows[0].monthlyExpenses || 0);
+    const disposable = income - expenses;
+    const { paidThisMonth, incomeAfterExpenses, afterDebtPayments } = await incomeAfterExpensesFor(debtorId, income, expenses);
+
+    const [activeDebts] = await pool.query(
+      'SELECT debtName, remainingAmount, monthlyInstallment FROM debts WHERE debtorID = ? AND status = ?',
+      [debtorId, 'active']
+    );
+    const totalMonthlyDebt = await totalMonthlyDebtFor(debtorId);
+    const remainingMonthlyDebt = await currentMonthDebtFor(debtorId);
+    const currentMonthlyDebt = round2(totalMonthlyDebt);
+    const newMonthlyPayment = round2(newInst);
+    // Keep the displayed total equal to the two displayed amounts.
+    const newTotalMonthlyDebt = round2(currentMonthlyDebt + newMonthlyPayment);
+    const currentDti = income > 0
+      ? (totalMonthlyDebt / income) * 100
+      : totalMonthlyDebt > 0 ? 100 : 0;
+    const newDti = income > 0
+      ? ((totalMonthlyDebt + newInst) / income) * 100
+      : totalMonthlyDebt + newInst > 0 ? 100 : 0;
+    const left = afterDebtPayments - remainingMonthlyDebt - newInst;
+    const available = afterDebtPayments - remainingMonthlyDebt;
+
+    // Simulate the months until existing debts are paid off and the new debt
+    // would fit into a healthy DTI band (35% or below).
+    const payoffRows = activeDebts.map((debt) => {
+      const monthly = Number(debt.monthlyInstallment || 0);
+      const remaining = Number(debt.remainingAmount || 0);
+      return {
+        debtName: debt.debtName,
+        monthly,
+        remaining,
+        monthsLeft: monthly > 0 ? Math.max(1, Math.ceil(remaining / monthly)) : 600,
+      };
+    });
+    let suggestedWaitMonths = null;
+    let manageableWaitMonths = null;
+    if (income > 0) {
+      for (let offset = 0; offset <= 600; offset += 1) {
+        const commitment = payoffRows.reduce(
+          (sum, debt) => sum + (debt.monthsLeft > offset ? debt.monthly : 0),
+          0
+        );
+        const projected = ((commitment + newInst) / income) * 100;
+        if (manageableWaitMonths === null && projected < 50) manageableWaitMonths = offset;
+        if (projected <= 35) {
+          suggestedWaitMonths = offset;
+          break;
+        }
+      }
+    }
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    if (debtType === 'PTPTN' && parseLocalDate(studyEndDate) < today) {
+      return res.status(400).json({ error: 'Study end date cannot be before today.' });
+    }
+    const monthKey = (offset) => {
+      const date = new Date(today.getFullYear(), today.getMonth() + offset, 1);
+      return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+    };
+    const suggestedDate = suggestedWaitMonths === null ? null : monthKey(suggestedWaitMonths);
+
+    let waiverDeadline = null;
+    let waiverEligible = false;
+    let timingAdvice = null;
+    if (debtType === 'PTPTN' && studyEndDate) {
+      const end = parseLocalDate(studyEndDate);
+      if (end) {
+        const deadline = addMonths(end, 12);
+        waiverDeadline = formatDate(deadline);
+        waiverEligible = today <= deadline;
+        const deadlineMonth = waiverDeadline.slice(0, 7);
+        if (newDti <= 35) {
+          timingAdvice = `Affordable now. To use the full ujrah waiver, settle the loan in full by ${waiverDeadline}.`;
+        } else if (suggestedDate && suggestedDate <= deadlineMonth) {
+          timingAdvice = `DTI is projected to be healthy by ${suggestedDate}, which is before the ${waiverDeadline} ujrah waiver deadline.`;
+        } else if (suggestedDate) {
+          timingAdvice = `DTI is projected to be healthy by ${suggestedDate}, but that is after the ${waiverDeadline} ujrah waiver deadline. A smaller amount or clearing current debt sooner may preserve the waiver.`;
+        } else {
+          timingAdvice = `No healthy timing was found within the projection. The ujrah waiver deadline is ${waiverDeadline}.`;
+        }
+      }
+    }
+
+    // The first existing debt that will be fully cleared.
+    const firstClear = payoffRows
+      .slice()
+      .sort((a, b) => a.monthsLeft - b.monthsLeft || a.remaining - b.remaining)[0] || null;
+    const firstClearDti = firstClear && income > 0
+      ? ((
+          payoffRows.reduce(
+            (sum, debt) => sum + (debt.monthsLeft > firstClear.monthsLeft ? debt.monthly : 0),
+            0
+          ) + newInst
+        ) / income) * 100
+      : null;
+
+    let verdict, tone;
+    if (newDti >= 50) { verdict = 'Not Recommended'; tone = 'bad'; }
+    else if (newDti > 35) { verdict = 'Caution'; tone = 'warn'; }
+    else { verdict = 'Affordable'; tone = 'ok'; }
+
+    res.json({
+      verdict,
+      tone,
+      currentDti: Math.round(currentDti * 10) / 10,
+      newDti: Math.round(newDti * 10) / 10,
+      monthlyIncome: income,
+      monthlyExpenses: expenses,
+      paidThisMonth,
+      incomeAfterExpenses,
+      afterDebtPayments,
+      disposable: Math.round(disposable * 100) / 100,
+      currentMonthlyDebt,
+      newMonthlyPayment,
+      newTotalMonthlyDebt,
+      available: Math.round(available * 100) / 100,
+      left: Math.round(left * 100) / 100,
+      suggestedWaitMonths,
+      manageableWaitMonths,
+      suggestedDate,
+      studyEndDate,
+      waiverDeadline,
+      waiverEligible,
+      timingAdvice,
+      firstClearDebtName: firstClear?.debtName ?? null,
+      firstClearDate: firstClear ? monthKey(firstClear.monthsLeft) : null,
+      firstClearDti: firstClearDti === null ? null : Math.round(firstClearDti * 10) / 10,
+    });
+  } catch (err) {
+    serverError(res, err);
+  }
+});
 
 module.exports = router;
