@@ -81,10 +81,42 @@ class DebtorDAO {
     return rows[0] || null;
   }
 
-  // Cached derived value: recalculated by utils/dti.js after every write that
-  // changes income or monthly commitments.
-  async updateDTI(debtorID, value) {
-    await pool.query('UPDATE debtor SET dtiRatio = ? WHERE debtorID = ?', [value, debtorID]);
+  async findFinances(debtorID) {
+    const [rows] = await pool.query(
+      'SELECT monthlyIncome, monthlyExpenses FROM debtor WHERE debtorID = ?',
+      [debtorID]
+    );
+    return rows[0] || null;
+  }
+
+  // Cached derived value. The three CASE branches mirror calculateDTI() in
+  // DebtsController so the stored column and the dashboard always agree.
+  async recalculateDTI(debtorID) {
+    await pool.query(
+      `UPDATE debtor d
+          SET dtiRatio = CASE
+            WHEN COALESCE(d.monthlyIncome, 0) > 0
+              THEN ROUND((
+                SELECT COALESCE(SUM(x.monthlyInstallment), 0)
+                  FROM debts x
+                 WHERE x.debtorID = d.debtorID AND x.status = 'active'
+              ) / d.monthlyIncome * 100, 2)
+            WHEN EXISTS (
+              SELECT 1 FROM debts x
+               WHERE x.debtorID = d.debtorID
+                 AND x.status = 'active'
+                 AND x.monthlyInstallment > 0
+            ) THEN 100
+            ELSE 0
+          END
+        WHERE d.debtorID = ?`,
+      [debtorID]
+    );
+    const [rows] = await pool.query(
+      'SELECT dtiRatio FROM debtor WHERE debtorID = ?',
+      [debtorID]
+    );
+    return rows[0]?.dtiRatio ?? null;
   }
 
   async updateFinances(debtorID, income, expenses) {

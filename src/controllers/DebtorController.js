@@ -1,5 +1,6 @@
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
+const express = require('express');
 const {
   EMAIL_MODE,
   sendVerificationCodeEmail,
@@ -7,7 +8,6 @@ const {
 } = require('../../email');
 const DebtorDAO = require('../repositories/DebtorDAO');
 const { ApiError } = require('../utils/errors');
-const { syncDTI } = require('../utils/dti');
 
 const pending = new Map();
 const CODE_TTL_MS = 10 * 60 * 1000;
@@ -312,7 +312,7 @@ class DebtorController {
 
     await this.#repository.updateFinances(debtorID, income, expenses);
     // Income changes the ratio, so the cached value is refreshed immediately.
-    await syncDTI(debtorID);
+    await this.#repository.recalculateDTI(debtorID);
     return this.#viewProfile(debtorID);
   }
 
@@ -443,6 +443,23 @@ class DebtorController {
       sendError(res, error);
     }
   };
+
+  // ---------- Routes ----------
+
+  router() {
+    const router = express.Router();
+    router.post('/register', this.registerAccount);
+    router.post('/register/verify', this.verifyAccount);
+    router.post('/register/resend', this.resendVerificationCode);
+    router.post('/login', this.login);
+    router.post('/forgot-password', this.forgotPassword);
+    router.post('/reset-password/verify', this.verifyResetCode);
+    router.post('/reset-password', this.resetPassword);
+    router.post('/profile', this.viewProfile);
+    router.post('/profile/update', this.updateFinances);
+    router.post('/profile/password', this.updatePassword);
+    return router;
+  }
 }
 
-module.exports = DebtorController;
+module.exports = new DebtorController().router();

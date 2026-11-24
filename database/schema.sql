@@ -73,36 +73,3 @@ CREATE TABLE IF NOT EXISTS payments (
   KEY debtID (debtID),
   CONSTRAINT payments_ibfk_1 FOREIGN KEY (debtID) REFERENCES debts (debtID) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
-
--- Read model used by the API. It restores debtType / bnplType without
--- duplicating those columns in the base debts table.
-CREATE OR REPLACE VIEW debt_details AS
-SELECT
-  d.debtID,
-  d.debtorID,
-  d.debtName,
-  CASE
-    WHEN pt.debtID IS NOT NULL THEN 'PTPTN'
-    WHEN bn.debtID IS NOT NULL THEN 'BNPL'
-    ELSE NULL
-  END AS debtType,
-  d.principalAmount,
-  d.remainingAmount,
-  d.interestRate,
-  d.monthlyInstallment,
-  d.startDate,
-  d.dueDate,
-  d.reminderDaysBefore,
-  d.installmentDuration,
-  d.notes,
-  d.status,
-  d.created_at,
-  bn.bnplType AS bnplType,
-  bn.lateCharge,
-  d.penalty,
-  pt.institutionName,
-  pt.studyLevel,
-  pt.studyEndDate
-FROM debts d
-LEFT JOIN debt_ptptn pt ON pt.debtID = d.debtID
-LEFT JOIN debt_bnpl bn ON bn.debtID = d.debtID;

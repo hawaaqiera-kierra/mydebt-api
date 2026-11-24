@@ -1,13 +1,19 @@
 const { pool } = require('../config/db');
+const { DEBT_ROW_SELECT } = require('../config/queries');
 
 /**
- * SQL-only data access for debts.
- * Controllers/services pass business values in; this class returns rows.
+ * SQL-only data access for debts and their PTPTN/BNPL subtypes.
+ * Controllers pass validated values in; this class owns every statement and
+ * every transaction boundary. No `debt_details` view is used.
  */
 class DebtsDAO {
+  // ---------- Reads ----------
+
   async findAllByDebtor(debtorID) {
     const [rows] = await pool.query(
-      'SELECT * FROM debt_details WHERE debtorID = ? AND status <> ? ORDER BY created_at DESC',
+      `${DEBT_ROW_SELECT}
+        WHERE d.debtorID = ? AND d.status <> ?
+        ORDER BY d.created_at DESC`,
       [debtorID, 'deleted']
     );
     return rows;
@@ -15,54 +21,215 @@ class DebtsDAO {
 
   async findById(debtorID, debtID) {
     const [rows] = await pool.query(
-      'SELECT * FROM debt_details WHERE debtID = ? AND debtorID = ? AND status <> ? LIMIT 1',
+      `${DEBT_ROW_SELECT}
+        WHERE d.debtID = ? AND d.debtorID = ? AND d.status <> ?
+        LIMIT 1`,
       [debtID, debtorID, 'deleted']
+    );
+    return rows[0] || null;
+  }
+
+  async findDetailById(debtID) {
+    const [rows] = await pool.query(
+      `${DEBT_ROW_SELECT} WHERE d.debtID = ? LIMIT 1`,
+      [debtID]
     );
     return rows[0] || null;
   }
 
   async getActiveDebts(debtorID) {
     const [rows] = await pool.query(
-      'SELECT * FROM debt_details WHERE debtorID = ? AND status = ?',
+      `${DEBT_ROW_SELECT}
+        WHERE d.debtorID = ? AND d.status = ?
+        ORDER BY d.interestRate DESC, d.remainingAmount ASC`,
       [debtorID, 'active']
     );
     return rows;
   }
 
-  async insertDebt(connection, values) {
-    const [result] = await connection.query(
-      `INSERT INTO debts
-        (debtorID, debtName, principalAmount, remainingAmount, interestRate,
-         monthlyInstallment, startDate, dueDate, reminderDaysBefore,
-         installmentDuration, notes, status, penalty)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
-      values
+  async findRawDebt(debtorID, debtID, status = 'active') {
+    const [rows] = await pool.query(
+      'SELECT * FROM debts WHERE debtID = ? AND debtorID = ? AND status = ?',
+      [debtID, debtorID, status]
     );
-    return result.insertId;
+    return rows[0] || null;
   }
 
-  async insertPTPTN(connection, debtID, institutionName, studyLevel, studyEndDate) {
-    await connection.query(
-      'INSERT INTO debt_ptptn (debtID, institutionName, studyLevel, studyEndDate) VALUES (?, ?, ?, ?)',
-      [debtID, institutionName, studyLevel, studyEndDate]
+  // Any status, including paid and deleted: used to authorise history reads.
+  async findRawDebtAny(debtorID, debtID) {
+    const [rows] = await pool.query(
+      'SELECT * FROM debts WHERE debtID = ? AND debtorID = ? LIMIT 1',
+      [debtID, debtorID]
     );
+    return rows[0] || null;
   }
 
-  async insertBNPL(connection, debtID, bnplType, lateCharge) {
-    await connection.query(
-      'INSERT INTO debt_bnpl (debtID, bnplType, lateCharge) VALUES (?, ?, ?)',
-      [debtID, bnplType, lateCharge]
+  async getPtpTn(debtID) {
+    const [rows] = await pool.query(
+      'SELECT * FROM debt_ptptn WHERE debtID = ? LIMIT 1',
+      [debtID]
     );
+    return rows[0] || null;
   }
 
-  async updateFields(connection, debtID, sets, values) {
-    await connection.query(
-      `UPDATE debts SET ${sets.join(', ')} WHERE debtID = ?`,
-      [...values, debtID]
-    );
+  async findDuplicateName(debtorID, name, excludeDebtID = null) {
+    const params = [debtorID, 'deleted', name];
+    let sql =
+      'SELECT debtID FROM debts WHERE debtorID = ? AND status <> ? AND LOWER(TRIM(debtName)) = LOWER(?)';
+    if (excludeDebtID !== null) {
+      sql += ' AND debtID <> ?';
+      params.push(excludeDebtID);
+    }
+    const [rows] = await pool.query(sql, params);
+    return rows;
   }
 
-  async cancelDebt(debtorID, debtID) {
+  async totalMonthlyDebtFor(debtorID) {
+    const [rows] = await pool.query(
+      `SELECT COALESCE(SUM(monthlyInstallment), 0) total
+         FROM debts
+        WHERE debtorID = ? AND status = 'active'`,
+      [debtorID]
+    );
+    return Number(rows[0]?.total || 0);
+  }
+
+  async activeDebtsForProjection(debtorID) {
+    const [rows] = await pool.query(
+      `SELECT debtName, remainingAmount, monthlyInstallment
+         FROM debts
+        WHERE debtorID = ? AND status = 'active'`,
+      [debtorID]
+    );
+    return rows;
+  }
+
+  // Rows used by the current-month commitment calculation.
+  async activeDebtSchedules(debtorID) {
+    const [rows] = await pool.query(
+      `SELECT debtID, monthlyInstallment, dueDate, startDate, created_at
+         FROM debts
+        WHERE debtorID = ? AND status = 'active'`,
+      [debtorID]
+    );
+    return rows;
+  }
+
+  // ---------- Writes ----------
+
+  /**
+   * Insert the parent debt row and its subtype row in one transaction.
+   * Returns the new debtID.
+   */
+  async createWithSubtype(debt, subtype) {
+    const connection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      const [result] = await connection.query(
+        `INSERT INTO debts
+          (debtorID, debtName, principalAmount, remainingAmount, interestRate,
+           monthlyInstallment, startDate, dueDate, reminderDaysBefore,
+           installmentDuration, notes, status, penalty)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+        [
+          debt.debtorID,
+          debt.debtName,
+          debt.principalAmount,
+          debt.remainingAmount,
+          debt.interestRate,
+          debt.monthlyInstallment,
+          debt.startDate,
+          debt.dueDate,
+          debt.reminderDaysBefore,
+          debt.installmentDuration,
+          debt.notes,
+          debt.penalty,
+        ]
+      );
+      const debtID = result.insertId;
+
+      if (subtype.type === 'BNPL') {
+        await connection.query(
+          'INSERT INTO debt_bnpl (debtID, bnplType, lateCharge) VALUES (?, ?, ?)',
+          [debtID, subtype.provider, subtype.lateCharge]
+        );
+      } else {
+        await connection.query(
+          'INSERT INTO debt_ptptn (debtID, institutionName, studyLevel, studyEndDate) VALUES (?, ?, ?, ?)',
+          [debtID, subtype.institutionName, subtype.studyLevel, subtype.studyEndDate]
+        );
+      }
+
+      await connection.commit();
+      return debtID;
+    } catch (error) {
+      await connection.rollback().catch(() => {});
+      throw error;
+    } finally {
+      connection.release();
+    }
+  }
+
+  /**
+   * Update the parent row and keep the subtype tables in sync in one
+   * transaction. The subtype row is preserved when the type does not change.
+   */
+  async updateWithSubtype(debtID, sets, values, subtype) {
+    const connection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
+
+      if (subtype.type === 'BNPL') {
+        await connection.query('DELETE FROM debt_ptptn WHERE debtID = ?', [debtID]);
+        const [existing] = await connection.query(
+          'SELECT debtID FROM debt_bnpl WHERE debtID = ? LIMIT 1',
+          [debtID]
+        );
+        if (existing.length) {
+          await connection.query(
+            'UPDATE debt_bnpl SET bnplType = ?, lateCharge = ? WHERE debtID = ?',
+            [subtype.provider, subtype.lateCharge, debtID]
+          );
+        } else {
+          await connection.query(
+            'INSERT INTO debt_bnpl (debtID, bnplType, lateCharge) VALUES (?, ?, ?)',
+            [debtID, subtype.provider, subtype.lateCharge]
+          );
+        }
+      } else {
+        await connection.query('DELETE FROM debt_bnpl WHERE debtID = ?', [debtID]);
+        const [existing] = await connection.query(
+          'SELECT debtID FROM debt_ptptn WHERE debtID = ? LIMIT 1',
+          [debtID]
+        );
+        if (existing.length) {
+          await connection.query(
+            'UPDATE debt_ptptn SET institutionName = ?, studyLevel = ? WHERE debtID = ?',
+            [subtype.institutionName, subtype.studyLevel, debtID]
+          );
+        } else {
+          await connection.query(
+            'INSERT INTO debt_ptptn (debtID, institutionName, studyLevel, studyEndDate) VALUES (?, ?, ?, ?)',
+            [debtID, subtype.institutionName, subtype.studyLevel, subtype.studyEndDate]
+          );
+        }
+      }
+
+      await connection.query(
+        `UPDATE debts SET ${sets.join(', ')} WHERE debtID = ?`,
+        [...values, debtID]
+      );
+
+      await connection.commit();
+    } catch (error) {
+      await connection.rollback().catch(() => {});
+      throw error;
+    } finally {
+      connection.release();
+    }
+  }
+
+  async markDeleted(debtorID, debtID) {
     const [result] = await pool.query(
       'UPDATE debts SET status = ? WHERE debtID = ? AND debtorID = ? AND status = ?',
       ['deleted', debtID, debtorID, 'active']
@@ -70,20 +237,7 @@ class DebtsDAO {
     return result.affectedRows > 0;
   }
 
-  async updateRemaining(connection, debtID, remainingAmount, status) {
-    await connection.query(
-      'UPDATE debts SET remainingAmount = ?, status = ? WHERE debtID = ?',
-      [remainingAmount, status, debtID]
-    );
-  }
-
-  async findDuplicateName(debtorID, name) {
-    const [rows] = await pool.query(
-      'SELECT debtID FROM debts WHERE debtorID = ? AND status <> ? AND LOWER(TRIM(debtName)) = LOWER(?)',
-      [debtorID, 'deleted', name]
-    );
-    return rows;
-  }
+  // ---------- Report ----------
 
   /**
    * Read-only data for the Reports screen.
@@ -91,7 +245,9 @@ class DebtsDAO {
    */
   async viewReport(debtorID) {
     const [debts] = await pool.query(
-      'SELECT * FROM debt_details WHERE debtorID = ? AND status <> ? ORDER BY created_at DESC',
+      `${DEBT_ROW_SELECT}
+        WHERE d.debtorID = ? AND d.status <> ?
+        ORDER BY d.created_at DESC`,
       [debtorID, 'deleted']
     );
 

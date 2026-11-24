@@ -14,7 +14,7 @@
  * Debt inheritance:
  * - `debts` stores shared columns only.
  * - `debt_ptptn` / `debt_bnpl` store type-specific columns.
- * - Reads use the `debt_details` view, which derives debtType + bnplType.
+ * - Reads join the subtype tables and derive debtType inline.
  */
 require('dotenv').config();
 const fs = require('fs');
@@ -50,7 +50,7 @@ function logEmailFailure(label, error) {
 
 /**
  * Optional first-deploy helper. When DB_AUTO_MIGRATE=true, the API creates the
- * tables/view from database/schema.sql if they do not exist yet.
+ * tables from database/schema.sql if they do not exist yet.
  * Existing databases should use database/migrations/*.sql instead.
  */
 async function applySchemaIfRequested() {
@@ -71,8 +71,8 @@ async function applySchemaIfRequested() {
     try {
       await connection.query(sql);
     } catch (error) {
-      // Old databases do not have debts.penalty yet, so the schema's view can
-      // fail on the first run. Move the column, then retry the idempotent schema.
+      // Old databases do not have debts.penalty yet, so the schema can fail
+      // on the first run. Move the column, then retry the idempotent schema.
       if (
         error.code === 'ER_BAD_FIELD_ERROR' &&
         /d\.penalty/i.test(`${error.sqlMessage || ''} ${error.sql || ''}`)
@@ -317,38 +317,6 @@ async function applyPenaltyInheritanceFix(connection) {
     }
   }
 
-  await connection.query(`
-    CREATE OR REPLACE VIEW debt_details AS
-    SELECT
-      d.debtID,
-      d.debtorID,
-      d.debtName,
-      CASE
-        WHEN pt.debtID IS NOT NULL THEN 'PTPTN'
-        WHEN bn.debtID IS NOT NULL THEN 'BNPL'
-        ELSE NULL
-      END AS debtType,
-      d.principalAmount,
-      d.remainingAmount,
-      d.interestRate,
-      d.monthlyInstallment,
-      d.startDate,
-      d.dueDate,
-      d.reminderDaysBefore,
-      d.installmentDuration,
-      d.notes,
-      d.status,
-      d.penalty,
-      d.created_at,
-      bn.bnplType AS bnplType,
-      bn.lateCharge,
-      pt.institutionName,
-      pt.studyLevel,
-      pt.studyEndDate
-    FROM debts d
-    LEFT JOIN debt_ptptn pt ON pt.debtID = d.debtID
-    LEFT JOIN debt_bnpl bn ON bn.debtID = d.debtID
-  `);
 }
 
 const { serverError } = require('./src/utils/helpers');
