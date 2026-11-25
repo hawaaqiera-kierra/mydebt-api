@@ -19,20 +19,16 @@ class DebtsDAO {
     return rows;
   }
 
-  async findById(debtorID, debtID) {
+  /**
+   * One debt with its subtype fields.
+   * Used by the details screen and by the create/update responses.
+   */
+  async viewDebt(debtorID, debtID) {
     const [rows] = await pool.query(
       `${DEBT_ROW_SELECT}
         WHERE d.debtID = ? AND d.debtorID = ? AND d.status <> ?
         LIMIT 1`,
       [debtID, debtorID, 'deleted']
-    );
-    return rows[0] || null;
-  }
-
-  async findDetailById(debtID) {
-    const [rows] = await pool.query(
-      `${DEBT_ROW_SELECT} WHERE d.debtID = ? LIMIT 1`,
-      [debtID]
     );
     return rows[0] || null;
   }

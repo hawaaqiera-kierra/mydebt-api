@@ -274,7 +274,7 @@ class DebtsController {
       // A new instalment changes the monthly commitment, so refresh the ratio.
       await this.#refreshDTI(debtorId);
 
-      const debt = await this.#debts.findDetailById(debtId);
+      const debt = await this.#debts.viewDebt(debtorId, debtId);
       res.status(201).json({
         debt: { ...debt, freeOption: freeOptionForDebt(debt) },
         elapsedInstallments,
@@ -341,7 +341,7 @@ class DebtsController {
     try {
       const debtorId = toDebtorId(req.query.debtorID);
       if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
-      const debt = await this.#debts.findById(debtorId, Number(req.params.id));
+      const debt = await this.#debts.viewDebt(debtorId, Number(req.params.id));
       if (!debt) return res.status(404).json({ error: 'Debt not found.' });
       res.json({
         debt: {
@@ -362,7 +362,7 @@ class DebtsController {
       const debtId = Number(req.params.id);
       if (!Number.isInteger(debtId) || debtId <= 0) return res.status(400).json({ error: 'Invalid debt.' });
 
-      const current = await this.#debts.findById(debtorId, debtId);
+      const current = await this.#debts.viewDebt(debtorId, debtId);
       if (!current) return res.status(404).json({ error: 'Debt not found.' });
       if (current.status === 'paid') {
         return res.status(400).json({ error: 'Paid-off debts cannot be updated.' });
@@ -522,7 +522,7 @@ class DebtsController {
       // Instalment changes move the ratio, so refresh it after the update.
       await this.#refreshDTI(debtorId);
 
-      const debt = await this.#debts.findDetailById(debtId);
+      const debt = await this.#debts.viewDebt(debtorId, debtId);
       res.json({
         debt: {
           ...debt,
