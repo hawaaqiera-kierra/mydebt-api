@@ -90,7 +90,8 @@ class DebtorDAO {
     return rows[0] || null;
   }
 
-  // Cached derived value. The three CASE branches mirror calculateDTI() in
+  // Cached derived value written by GET /api/dti (and after every debt or
+  // payment change). The three CASE branches mirror calculateDTI() in
   // DebtsController so the stored column and the dashboard always agree.
   async recalculateDTI(debtorID) {
     await pool.query(

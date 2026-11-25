@@ -33,7 +33,8 @@ class DebtsDAO {
     return rows[0] || null;
   }
 
-  async getActiveDebts(debtorID) {
+  // Active debts in priority order; feeds GET /api/priority.
+  async viewPaymentPriority(debtorID) {
     const [rows] = await pool.query(
       `${DEBT_ROW_SELECT}
         WHERE d.debtorID = ? AND d.status = ?

@@ -654,7 +654,7 @@ class DebtsController {
     try {
       const debtorId = toDebtorId(req.query.debtorID);
       if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
-      const debts = await this.#debts.getActiveDebts(debtorId);
+      const debts = await this.#debts.viewPaymentPriority(debtorId);
       const { avalanche, snowball } = calculatePaymentPriority(debts);
       res.json({ avalanche, snowball });
     } catch (err) {
