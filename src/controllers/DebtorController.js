@@ -134,7 +134,7 @@ class DebtorController {
 
     let result;
     try {
-      result = await this.#repository.verifyAccount(
+      result = await this.#repository.createAccount(
         registration.debtorName,
         email,
         registration.hash

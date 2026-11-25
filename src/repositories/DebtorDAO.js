@@ -9,8 +9,8 @@ class DebtorDAO {
     return rows;
   }
 
-  // The account row is inserted when the verification code is accepted.
-  async verifyAccount(name, email, passwordHash) {
+  // Inserts the account row once the verification code is accepted.
+  async createAccount(name, email, passwordHash) {
     const [result] = await pool.query(
       'INSERT INTO debtor (debtorName, debtorEmail, debtorPassword) VALUES (?, ?, ?)',
       [name, email, passwordHash]
