@@ -73,7 +73,7 @@ class DebtorDAO {
     );
   }
 
-  async getProfile(debtorID) {
+  async viewProfile(debtorID) {
     const [rows] = await pool.query(
       'SELECT debtorID, debtorName, debtorEmail, monthlyIncome, monthlyExpenses, dtiRatio FROM debtor WHERE debtorID = ?',
       [debtorID]

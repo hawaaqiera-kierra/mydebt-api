@@ -281,7 +281,7 @@ class DebtorController {
   }
 
   async #viewProfile(debtorID) {
-    const profile = await this.#repository.getProfile(debtorID);
+    const profile = await this.#repository.viewProfile(debtorID);
     if (!profile) throw new ApiError(404, 'Account not found.');
     return { profile };
   }
