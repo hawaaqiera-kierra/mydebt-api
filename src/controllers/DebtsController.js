@@ -12,6 +12,7 @@ const {
   countElapsedInstallments,
   round2,
   addMonths,
+  effectiveStartDate,
 } = require('../utils/helpers');
 const {
   DEBT_POLICIES,
@@ -58,6 +59,17 @@ const calculatePaymentPriority = (debts) => {
   return { avalanche, snowball };
 };
 
+/** Monthly instalment from principal, annual rate and duration. */
+const monthlyInstalmentFor = (principal, annualRate, months) =>
+  round2((principal * (1 + (annualRate / 100) * (months / 12))) / months);
+
+/** Affordability band for a projected DTI. */
+const verdictFor = (dti) => {
+  if (dti >= 50) return { verdict: 'Not Recommended', tone: 'bad' };
+  if (dti > 35) return { verdict: 'Caution', tone: 'warn' };
+  return { verdict: 'Affordable', tone: 'ok' };
+};
+
 /**
  * Debt controller.
  * Parses and validates requests, applies debt policy and returns JSON.
@@ -85,14 +97,7 @@ class DebtsController {
       if (paid.has(debt.debtID)) continue;
       const dueDay = Math.min(Number(debt.dueDate || 1), daysInMonth);
       const dueDate = new Date(year, month, dueDay);
-      const addedDate = parseLocalDate(debt.created_at);
-      const startDate = parseLocalDate(debt.startDate);
-      const effectiveStart =
-        addedDate && startDate
-          ? addedDate > startDate
-            ? addedDate
-            : startDate
-          : addedDate || startDate;
+      const effectiveStart = effectiveStartDate(debt.startDate, debt.created_at);
       if (effectiveStart && dueDate < effectiveStart) continue;
       total += Number(debt.monthlyInstallment || 0);
     }
@@ -213,8 +218,7 @@ class DebtsController {
       // If the client leaves the monthly payment blank, the backend calculates
       // it from the principal, duration and provider interest rate.
       if (monthlyInstallment === null) {
-        const totalWithInterest = principalAmount * (1 + (interestRate / 100) * (installmentDuration / 12));
-        monthlyInstallment = round2(totalWithInterest / installmentDuration);
+        monthlyInstallment = monthlyInstalmentFor(principalAmount, interestRate, installmentDuration);
       }
       if (!Number.isFinite(monthlyInstallment) || monthlyInstallment <= 0) {
         return res.status(400).json({ error: 'Monthly payment must be greater than 0.' });
@@ -505,8 +509,7 @@ class DebtsController {
       vals.push(policy.penalty || '');
 
       if (!provided('monthlyInstallment') && (provided('principalAmount') || provided('installmentDuration'))) {
-        const totalWithInterest = effectivePrincipal * (1 + (planRate / 100) * (effectiveDuration / 12));
-        effectiveMonthly = round2(totalWithInterest / effectiveDuration);
+        effectiveMonthly = monthlyInstalmentFor(effectivePrincipal, planRate, effectiveDuration);
         sets.push('monthlyInstallment = ?');
         vals.push(effectiveMonthly);
       }
@@ -590,10 +593,7 @@ class DebtsController {
       const left = afterDebtPayments - remainingMonthlyDebt - newInst;
       const available = afterDebtPayments - remainingMonthlyDebt;
 
-      let verdict, tone;
-      if (newDti >= 50) { verdict = 'Not Recommended'; tone = 'bad'; }
-      else if (newDti > 35) { verdict = 'Caution'; tone = 'warn'; }
-      else { verdict = 'Affordable'; tone = 'ok'; }
+      const { verdict, tone } = verdictFor(newDti);
 
       res.json({
         verdict,
@@ -672,9 +672,7 @@ class DebtsController {
       const active = report.debts.filter((d) => d.status === 'active');
       const total = active.reduce((s, d) => s + Number(d.remainingAmount || 0), 0);
       const inst = await this.#debts.totalMonthlyDebtFor(debtorId);
-      const dti = report.income > 0
-        ? Math.round((inst / report.income) * 10000) / 100
-        : inst > 0 ? 100 : 0;
+      const { dti } = calculateDTI(report.income, inst);
       res.json({
         debts: report.debts,
         total: Math.round(total * 100) / 100,
@@ -733,8 +731,7 @@ class DebtsController {
 
       let newInst = rawMonthly;
       if (newInst === null) {
-        const totalWithInterest = principalAmount * (1 + (planRate / 100) * (months / 12));
-        newInst = round2(totalWithInterest / months);
+        newInst = monthlyInstalmentFor(principalAmount, planRate, months);
       }
       if (!Number.isFinite(newInst) || newInst <= 0) {
         return res.status(400).json({ error: 'Monthly payment must be greater than 0.' });
@@ -840,10 +837,7 @@ class DebtsController {
           ) / income) * 100
         : null;
 
-      let verdict, tone;
-      if (newDti >= 50) { verdict = 'Not Recommended'; tone = 'bad'; }
-      else if (newDti > 35) { verdict = 'Caution'; tone = 'warn'; }
-      else { verdict = 'Affordable'; tone = 'ok'; }
+      const { verdict, tone } = verdictFor(newDti);
 
       res.json({
         verdict,

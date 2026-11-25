@@ -11,6 +11,7 @@ const {
   formatDate,
   parseLocalDate,
   round2,
+  effectiveStartDate,
 } = require('../utils/helpers');
 const { calculateLateCharge } = require('../config/policies');
 
@@ -145,12 +146,7 @@ class PaymentsController {
           const dueDay = Number(d.dueDate);
           // Clamp to the last day of the month (e.g. due day 31 in February).
           const dueDate = dueDateInMonth(today.getFullYear(), today.getMonth(), dueDay);
-          const startDate = parseLocalDate(d.startDate);
-          const addedDate = parseLocalDate(d.created_at);
-          const effectiveStart =
-            startDate && addedDate
-              ? startDate > addedDate ? startDate : addedDate
-              : startDate || addedDate;
+          const effectiveStart = effectiveStartDate(d.startDate, d.created_at);
           if (effectiveStart && dueDate < effectiveStart) return null;
 
           const days = Math.round((dueDate - today) / 86400000);
@@ -209,14 +205,7 @@ class PaymentsController {
         .map((debt) => {
           const day = Math.min(Number(debt.dueDate), daysInMonth);
           const dueDate = new Date(year, month - 1, day);
-          const addedDate = parseLocalDate(debt.created_at);
-          const startDate = parseLocalDate(debt.startDate);
-          const effectiveStart =
-            addedDate && startDate
-              ? addedDate > startDate
-                ? addedDate
-                : startDate
-              : addedDate || startDate;
+          const effectiveStart = effectiveStartDate(debt.startDate, debt.created_at);
           // Do not show a due date before the debt existed or before its start date.
           if (effectiveStart && dueDate < effectiveStart) return null;
 

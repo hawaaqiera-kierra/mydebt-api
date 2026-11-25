@@ -69,6 +69,15 @@ const countElapsedInstallments = (start, dueDay, duration, today) => {
 
 const round2 = (n) => Math.round(n * 100) / 100;
 
+// Date a debt really starts: the later of its start date and the day the row
+// was created, so a debt never shows due dates before it existed.
+const effectiveStartDate = (startDate, createdAt) => {
+  const start = parseLocalDate(startDate);
+  const added = parseLocalDate(createdAt);
+  if (start && added) return start > added ? start : added;
+  return start || added;
+};
+
 module.exports = {
   toDebtorId,
   serverError,
@@ -81,4 +90,5 @@ module.exports = {
   firstDueDateFor,
   countElapsedInstallments,
   round2,
+  effectiveStartDate,
 };

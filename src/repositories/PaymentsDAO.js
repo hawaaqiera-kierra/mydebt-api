@@ -1,10 +1,14 @@
 const { pool } = require('../config/db');
 const { DEBT_ROW_SELECT } = require('../config/queries');
 const DebtsDAO = require('./DebtsDAO');
+const {
+  round2,
+  dueDateInMonth,
+  formatDate,
+  effectiveStartDate,
+} = require('../utils/helpers');
 
 const debtsDAO = new DebtsDAO();
-
-const round2 = (n) => Math.round(n * 100) / 100;
 
 /**
  * SQL-only data access for payments and scheduled payment rows.
@@ -129,7 +133,6 @@ class PaymentsDAO {
    * `overdue`. Logging a payment turns that row into `completed`.
    */
   async syncScheduledPayments(debtorID) {
-    const { round2: r2, dueDateInMonth, formatDate, parseLocalDate } = require('../utils/helpers');
     const now = new Date();
     now.setHours(0, 0, 0, 0);
     const year = now.getFullYear();
@@ -168,16 +171,12 @@ class PaymentsDAO {
       if (completed.has(debt.debtID)) continue;
       const monthly = Number(debt.monthlyInstallment || 0);
       const remaining = Number(debt.remainingAmount || 0);
-      const amount = r2(Math.min(monthly, remaining));
+      const amount = round2(Math.min(monthly, remaining));
       if (amount <= 0) continue;
 
       const dueDay = Number(debt.dueDate);
       const dueDate = dueDateInMonth(year, month, dueDay);
-      const startDate = parseLocalDate(debt.startDate);
-      const addedDate = parseLocalDate(debt.created_at);
-      const effectiveStart = startDate && addedDate
-        ? startDate > addedDate ? startDate : addedDate
-        : startDate || addedDate;
+      const effectiveStart = effectiveStartDate(debt.startDate, debt.created_at);
       if (effectiveStart && dueDate < effectiveStart) continue;
 
       const paymentStatus = dueDate < now ? 'overdue' : 'pending';

@@ -8,6 +8,7 @@ const {
 } = require('../../email');
 const DebtorDAO = require('../repositories/DebtorDAO');
 const { ApiError } = require('../utils/errors');
+const { toDebtorId } = require('../utils/helpers');
 
 const pending = new Map();
 const CODE_TTL_MS = 10 * 60 * 1000;
@@ -16,11 +17,6 @@ const RESEND_COOLDOWN_MS = 30 * 1000;
 const isEmail = (value) => typeof value === 'string' && /^\S+@\S+\.\S+$/.test(value);
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
 const makeCode = () => String(Math.floor(Math.random() * 10000)).padStart(4, '0');
-
-const toDebtorId = (value) => {
-  const id = Number(value);
-  return Number.isInteger(id) && id > 0 ? id : null;
-};
 
 const sendError = (res, error) => {
   if (error instanceof ApiError) {
