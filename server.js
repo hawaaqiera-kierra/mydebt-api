@@ -87,10 +87,55 @@ async function applySchemaIfRequested() {
     await applyPaymentScheduleFix(connection);
     await applyDebtorColumnCleanup(connection);
     await applySubtypePrimaryKeyFix(connection);
+    await ensureDtiRatioColumn(connection);
     console.log('Database schema is ready.');
   } finally {
     await connection.end();
   }
+}
+
+/**
+ * Adds debtor.dtiRatio on databases created before the column existed and
+ * backfills it from income and active debts. Safe to run on every boot.
+ */
+async function ensureDtiRatioColumn(connection) {
+  const [columns] = await connection.query(
+    `SELECT COLUMN_NAME
+       FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'debtor'
+        AND COLUMN_NAME = 'dtiRatio'`
+  );
+  if (columns.length) return;
+
+  try {
+    await connection.query(
+      'ALTER TABLE debtor ADD COLUMN dtiRatio DECIMAL(7,2) DEFAULT NULL AFTER monthlyExpenses'
+    );
+  } catch (error) {
+    if (error.code === 'ER_DUP_FIELDNAME') return;
+    throw error;
+  }
+
+  await connection.query(
+    `UPDATE debtor d
+        SET dtiRatio = CASE
+          WHEN COALESCE(d.monthlyIncome, 0) > 0
+            THEN ROUND((
+              SELECT COALESCE(SUM(x.monthlyInstallment), 0)
+                FROM debts x
+               WHERE x.debtorID = d.debtorID AND x.status = 'active'
+            ) / d.monthlyIncome * 100, 2)
+          WHEN EXISTS (
+            SELECT 1 FROM debts x
+             WHERE x.debtorID = d.debtorID
+               AND x.status = 'active'
+               AND x.monthlyInstallment > 0
+          ) THEN 100
+          ELSE 0
+        END`
+  );
+  console.log('Added debtor.dtiRatio and backfilled existing rows.');
 }
 
 /** Idempotent add of debt_ptptn.studyEndDate for existing databases. */
