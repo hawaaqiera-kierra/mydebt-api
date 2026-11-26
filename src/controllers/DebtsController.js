@@ -59,9 +59,11 @@ const calculatePaymentPriority = (debts) => {
   return { avalanche, snowball };
 };
 
-/** Monthly instalment from principal, annual rate and duration. */
+/** Monthly instalment from principal, annual rate and duration.
+ *  Rounded up to the next sen so the instalments always cover the principal
+ *  (400 / 3 = 133.34, not 133.33 which totals 399.99). */
 const monthlyInstalmentFor = (principal, annualRate, months) =>
-  round2((principal * (1 + (annualRate / 100) * (months / 12))) / months);
+  Math.ceil(((principal * (1 + (annualRate / 100) * (months / 12))) / months) * 100 - 1e-6) / 100;
 
 /** Affordability band for a projected DTI. */
 const verdictFor = (dti) => {

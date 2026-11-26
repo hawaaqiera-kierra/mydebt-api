@@ -203,7 +203,9 @@ const debtNumbersError = (principal, monthly, duration, annualRate) => {
   const expectedTotal = principal * (1 + (annualRate / 100) * (duration / 12));
   const expectedMonthly = expectedTotal / duration;
 
-  if (totalPaid < principal) {
+  // Allow five sen of rounding slack: an instalment rounded down by one or two
+  // sen must not be reported as "less than the principal".
+  if (totalPaid < principal - 0.05) {
     return `The total of your monthly payments (RM ${round2(totalPaid)}) is less than the principal (RM ${round2(principal)}). Increase the monthly payment or the duration.`;
   }
   if (monthly < expectedMonthly * 0.8) {
