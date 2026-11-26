@@ -88,10 +88,27 @@ async function applySchemaIfRequested() {
     await applyDebtorColumnCleanup(connection);
     await applySubtypePrimaryKeyFix(connection);
     await ensureDtiRatioColumn(connection);
+    await dropDebtDetailsView(connection);
     console.log('Database schema is ready.');
   } finally {
     await connection.end();
   }
+}
+
+/**
+ * The API joins the subtype tables directly, so the old read-model view is no
+ * longer referenced. Dropping it is idempotent and safe to run on every boot.
+ */
+async function dropDebtDetailsView(connection) {
+  const [views] = await connection.query(
+    `SELECT TABLE_NAME
+       FROM information_schema.VIEWS
+      WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'debt_details'`
+  );
+  if (!views.length) return;
+  await connection.query('DROP VIEW IF EXISTS debt_details');
+  console.log('Dropped the unused debt_details view.');
 }
 
 /**
@@ -397,6 +414,12 @@ app.get('/api/health', async (req, res) => {
           AND COLUMN_NAME IN ('paymentDate', 'paymentTime', 'scheduledDate')`
     );
     const paymentColumn = (name) => paymentColumns.find((column) => column.COLUMN_NAME === name);
+    const [views] = await pool.query(
+      `SELECT TABLE_NAME
+         FROM information_schema.VIEWS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'debt_details'`
+    );
     const childPrimaryKey = (table) => {
       const columns = childColumns.filter((column) => column.TABLE_NAME === table);
       if (columns.some((column) => column.COLUMN_NAME === 'id')) return 'id';
@@ -418,6 +441,7 @@ app.get('/api/health', async (req, res) => {
         paymentScheduledDate: Boolean(paymentColumn('scheduledDate')),
         paymentDateNullable: paymentColumn('paymentDate')?.IS_NULLABLE === 'YES',
         paymentTimeNullable: paymentColumn('paymentTime')?.IS_NULLABLE === 'YES',
+        debtDetailsView: views.length > 0,
       },
     });
   } catch (err) {
