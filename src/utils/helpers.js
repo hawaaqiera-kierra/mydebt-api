@@ -34,6 +34,18 @@ const dueDateInMonth = (year, month, day) => {
 const formatDate = (d) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
+// Today's calendar date (YYYY-MM-DD) for MyDebt users. The hosted server runs
+// in UTC, 8 hours behind Malaysia, so "today" must be worked out in the users'
+// time zone; otherwise today's date counts as "the future" from midnight to 8am.
+const APP_TIME_ZONE = process.env.APP_TIME_ZONE || 'Asia/Kuala_Lumpur';
+const todayInAppTimeZone = (now = new Date()) =>
+  new Intl.DateTimeFormat('en-CA', {
+    timeZone: APP_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+
 // Parses a MySQL DATE/DATETIME value as a local calendar day, without UTC shifts.
 const parseLocalDate = (value) => {
   if (!value) return null;
@@ -82,6 +94,7 @@ module.exports = {
   toDebtorId,
   serverError,
   isDateString,
+  todayInAppTimeZone,
   toAmount,
   dueDateInMonth,
   formatDate,
