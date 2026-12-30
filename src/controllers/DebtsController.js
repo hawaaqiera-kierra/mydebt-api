@@ -6,6 +6,7 @@ const {
   toDebtorId,
   serverError,
   isDateString,
+  todayInAppTimeZone,
   toAmount,
   formatDate,
   parseLocalDate,
@@ -191,16 +192,16 @@ class DebtsController {
       }
       if (!startDate) return res.status(400).json({ error: 'Please choose a start date.' });
       if (!isDateString(startDate)) return res.status(400).json({ error: 'Start date must be a valid date (YYYY-MM-DD).' });
-      const start = parseLocalDate(startDate);
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-      if (!start) return res.status(400).json({ error: 'Start date must be a valid date (YYYY-MM-DD).' });
-      if (start > today) {
+      // Both are YYYY-MM-DD, so comparing the text compares the dates.
+      const todayText = todayInAppTimeZone();
+      if (startDate > todayText) {
         return res.status(400).json({
           error: 'Start date cannot be tomorrow or in the future.',
           code: 'START_DATE_FUTURE',
         });
       }
+      const start = parseLocalDate(startDate);
+      const today = parseLocalDate(todayText);
       if (notes && notes.length > 255) return res.status(400).json({ error: 'Notes must be 255 characters or fewer.' });
       if (debtType === 'PTPTN') {
         if (!institutionName) return res.status(400).json({ error: 'Please enter the institution name for PTPTN.' });
@@ -419,6 +420,12 @@ class DebtsController {
       if (provided('startDate')) {
         const startDate = String(req.body.startDate);
         if (!isDateString(startDate)) return res.status(400).json({ error: 'Start date must be a valid date (YYYY-MM-DD).' });
+        if (startDate > todayInAppTimeZone()) {
+          return res.status(400).json({
+            error: 'Start date cannot be tomorrow or in the future.',
+            code: 'START_DATE_FUTURE',
+          });
+        }
         sets.push('startDate = ?');
         vals.push(startDate);
       }
