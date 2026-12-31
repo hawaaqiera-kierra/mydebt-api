@@ -76,6 +76,26 @@ class PaymentsDAO {
     return round2(Number(rows[0]?.paid || 0));
   }
 
+  /**
+   * Active SPayLater debts that still have an overdue scheduled payment.
+   * Call syncScheduledPayments first so past-due rows are marked overdue.
+   */
+  async overdueSpaylaterDebts(debtorID) {
+    const [rows] = await pool.query(
+      `SELECT DISTINCT d.debtID, d.debtName
+         FROM debts d
+         JOIN debt_bnpl bn ON bn.debtID = d.debtID
+         JOIN payments p ON p.debtID = d.debtID
+        WHERE d.debtorID = ?
+          AND d.status = 'active'
+          AND bn.bnplType = 'SPayLater'
+          AND p.paymentStatus = 'overdue'
+        ORDER BY d.debtID`,
+      [debtorID]
+    );
+    return rows;
+  }
+
   // Active debts with everything the reminder builder needs.
   async reminderDebts(debtorID) {
     const [rows] = await pool.query(

@@ -282,40 +282,8 @@ class DebtorController {
     return { profile };
   }
 
-  async #updateFinances({ debtorID, monthlyIncome, monthlyExpenses }) {
-    if (monthlyIncome === undefined && monthlyExpenses === undefined) {
-      throw new ApiError(400, 'Nothing to update.');
-    }
-
-    const rawIncome = String(monthlyIncome ?? '').replace(/,/g, '').trim();
-    const rawExpenses = String(monthlyExpenses ?? '').replace(/,/g, '').trim();
-
-    let income = null;
-    if (rawIncome !== '') {
-      income = Number(rawIncome);
-      if (!Number.isFinite(income) || income < 0 || income >= 100000000) {
-        throw new ApiError(400, 'Monthly income must be a valid number.');
-      }
-    }
-
-    let expenses = null;
-    if (rawExpenses !== '') {
-      expenses = Number(rawExpenses);
-      if (!Number.isFinite(expenses) || expenses < 0 || expenses >= 100000000) {
-        throw new ApiError(400, 'Monthly expenses must be a valid number.');
-      }
-    }
-
-    await this.#repository.updateProfile(debtorID, {
-      monthlyIncome: income,
-      monthlyExpenses: expenses,
-    });
-    // Income changes the ratio, so the cached value is refreshed immediately.
-    await this.#repository.recalculateDTI(debtorID);
-    return this.#viewProfile(debtorID);
-  }
-
-  async #updatePassword({ debtorID, currentPassword, newPassword }) {
+  /** Validates the current/new password pair and returns the new hash. */
+  async #passwordHashFor(debtorID, currentPassword, newPassword) {
     const current = String(currentPassword || '');
     const next = String(newPassword || '');
     if (!current) throw new ApiError(400, 'Please enter your current password.');
@@ -337,9 +305,62 @@ class DebtorController {
       throw new ApiError(400, 'Your new password must be different from the current password.');
     }
 
-    await this.#repository.updateProfile(debtorID, {
-      passwordHash: await bcrypt.hash(next, 10),
-    });
+    return bcrypt.hash(next, 10);
+  }
+
+  /**
+   * Combined "Update profile": finances and password can be saved together
+   * or independently. Everything is validated before the single UPDATE so a
+   * wrong current password leaves the finances untouched as well.
+   */
+  async #updateProfile({ debtorID, monthlyIncome, monthlyExpenses, currentPassword, newPassword }) {
+    const hasIncome = monthlyIncome !== undefined;
+    const hasExpenses = monthlyExpenses !== undefined;
+    const wantsPassword = newPassword !== undefined && String(newPassword) !== '';
+
+    if (!hasIncome && !hasExpenses && !wantsPassword) {
+      throw new ApiError(400, 'Nothing to update.');
+    }
+
+    const updates = {};
+
+    if (hasIncome) {
+      const rawIncome = String(monthlyIncome ?? '').replace(/,/g, '').trim();
+      let income = null;
+      if (rawIncome !== '') {
+        income = Number(rawIncome);
+        if (!Number.isFinite(income) || income < 0 || income >= 100000000) {
+          throw new ApiError(400, 'Monthly income must be a valid number.');
+        }
+      }
+      updates.monthlyIncome = income;
+    }
+
+    if (hasExpenses) {
+      const rawExpenses = String(monthlyExpenses ?? '').replace(/,/g, '').trim();
+      let expenses = null;
+      if (rawExpenses !== '') {
+        expenses = Number(rawExpenses);
+        if (!Number.isFinite(expenses) || expenses < 0 || expenses >= 100000000) {
+          throw new ApiError(400, 'Monthly expenses must be a valid number.');
+        }
+      }
+      updates.monthlyExpenses = expenses;
+    }
+
+    if (wantsPassword) {
+      updates.passwordHash = await this.#passwordHashFor(debtorID, currentPassword, newPassword);
+    }
+
+    await this.#repository.updateProfile(debtorID, updates);
+    // Income changes the ratio, so the cached value is refreshed immediately.
+    if (hasIncome || hasExpenses) await this.#repository.recalculateDTI(debtorID);
+    return this.#viewProfile(debtorID);
+  }
+
+  async #updatePassword({ debtorID, currentPassword, newPassword }) {
+    const passwordHash = await this.#passwordHashFor(debtorID, currentPassword, newPassword);
+    await this.#repository.updateProfile(debtorID, { passwordHash });
     return { ok: true };
   }
 
@@ -412,14 +433,16 @@ class DebtorController {
     }
   };
 
-  updateFinances = async (req, res) => {
+  updateProfile = async (req, res) => {
     try {
       const debtorID = toDebtorId(req.body.debtorID);
       if (!debtorID) throw new ApiError(400, 'Missing debtor.');
-      const result = await this.#updateFinances({
+      const result = await this.#updateProfile({
         debtorID,
         monthlyIncome: req.body.monthlyIncome,
         monthlyExpenses: req.body.monthlyExpenses,
+        currentPassword: req.body.currentPassword,
+        newPassword: req.body.newPassword,
       });
       res.json(result);
     } catch (error) {
@@ -454,7 +477,7 @@ class DebtorController {
     router.post('/reset-password/verify', this.verifyResetCode);
     router.post('/reset-password', this.resetPassword);
     router.post('/profile', this.viewProfile);
-    router.post('/profile/update', this.updateFinances);
+    router.post('/profile/update', this.updateProfile);
     router.post('/profile/password', this.updatePassword);
     return router;
   }

@@ -59,6 +59,40 @@ const DEBT_POLICIES = {
 
 const BNPL_PROVIDERS = ['SPayLater', 'Atome', 'GrabPayLater'];
 
+// ShopeePayLater freezes the account while any SPayLater instalment is
+// overdue. While frozen the user cannot add a new SPayLater debt; existing
+// debts are still paid month by month as usual. Once the overdue instalment
+// is paid there is no overdue row left, so the freeze lifts by itself.
+const FREEZING_PROVIDER = 'SPayLater';
+
+const quoteNames = (debts) => {
+  const names = debts.map((debt) => `"${debt.debtName}"`);
+  return names.length <= 1
+    ? names.join('')
+    : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+};
+
+/** Freeze status from the active SPayLater debts that have an overdue payment. */
+const spaylaterFreezeStatus = (overdueDebts) => {
+  const debts = (overdueDebts || []).map((debt) => ({
+    debtID: debt.debtID,
+    debtName: debt.debtName,
+  }));
+  if (!debts.length) return { frozen: false, reason: null, overdueDebts: [] };
+  const verb = debts.length === 1 ? 'has' : 'have';
+  return {
+    frozen: true,
+    reason:
+      `Your SPayLater account is frozen because ${quoteNames(debts)} ${verb} an overdue payment. ` +
+      'ShopeePayLater freezes your account when a payment is overdue, so you cannot add a new ' +
+      'SPayLater debt. Pay the overdue amount and you can add SPayLater debts again.',
+    overdueDebts: debts,
+  };
+};
+
+const isFreezingProvider = (debtType, provider) =>
+  debtType === 'BNPL' && provider === FREEZING_PROVIDER;
+
 const DEFAULT_POLICY = {
   annualRate: 3,
   lateCharge: 5,
@@ -222,7 +256,10 @@ module.exports = {
   MONTHLY_DURATIONS,
   DEBT_POLICIES,
   BNPL_PROVIDERS,
+  FREEZING_PROVIDER,
   DEFAULT_POLICY,
+  spaylaterFreezeStatus,
+  isFreezingProvider,
   policyFor,
   policyForDebt,
   isValidProvider,

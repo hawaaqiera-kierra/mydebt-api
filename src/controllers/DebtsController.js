@@ -27,6 +27,8 @@ const {
   bnplPolicyValues,
   calculateLateCharge,
   debtNumbersError,
+  spaylaterFreezeStatus,
+  isFreezingProvider,
 } = require('../config/policies');
 
 /**
@@ -117,6 +119,40 @@ class DebtsController {
   async #refreshDTI(debtorID) {
     await this.#debtors.recalculateDTI(debtorID);
   }
+
+  /**
+   * SPayLater freeze status. It is derived on every call, never stored: once
+   * the overdue instalment is paid, no overdue row is left, so the account
+   * unfreezes and new SPayLater debts are allowed again.
+   */
+  async #spaylaterFreeze(debtorID, { sync = true } = {}) {
+    if (sync) await this.#payments.syncScheduledPayments(debtorID);
+    return spaylaterFreezeStatus(await this.#payments.overdueSpaylaterDebts(debtorID));
+  }
+
+  /** Adds the freeze flag the client shows on active SPayLater debts. */
+  #withFreeze(debt, freeze) {
+    const frozen = freeze.frozen && debt.status === 'active' && isFreezingProvider(debt.debtType, debt.bnplType);
+    return { ...debt, frozen, frozenReason: frozen ? freeze.reason : null };
+  }
+
+  #frozenResponse(res, freeze) {
+    return res.status(409).json({
+      error: freeze.reason,
+      code: 'SPAYLATER_FROZEN',
+      overdueDebts: freeze.overdueDebts,
+    });
+  }
+
+  spaylaterStatus = async (req, res) => {
+    try {
+      const debtorId = toDebtorId(req.query.debtorID);
+      if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
+      res.json(await this.#spaylaterFreeze(debtorId));
+    } catch (err) {
+      serverError(res, err);
+    }
+  };
 
   // ---------- HTTP handlers ----------
 
@@ -213,6 +249,10 @@ class DebtsController {
         if (studyLevel.length > 60) return res.status(400).json({ error: 'Study level must be 60 characters or fewer.' });
       }
       if (debtType === 'BNPL' && !isValidProvider(bnplType)) return res.status(400).json({ error: 'Please choose a valid BNPL provider.' });
+      if (isFreezingProvider(debtType, bnplType)) {
+        const freeze = await this.#spaylaterFreeze(debtorId);
+        if (freeze.frozen) return this.#frozenResponse(res, freeze);
+      }
 
       const policy = policyFor(debtType, bnplType);
       if (!policy) return res.status(400).json({ error: 'No policy is configured for this debt type.' });
@@ -296,7 +336,7 @@ class DebtsController {
     try {
       const debtorId = toDebtorId(req.query.debtorID);
       if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
-      await this.#payments.syncScheduledPayments(debtorId);
+      const freeze = await this.#spaylaterFreeze(debtorId);
       const rows = await this.#debts.findAllByDebtor(debtorId);
 
       const now = new Date();
@@ -327,10 +367,11 @@ class DebtsController {
       }
 
       res.json({
+        spaylaterFreeze: freeze,
         debts: rows.map((debt) => {
           const months = statusByMonth.get(debt.debtID) || {};
           return {
-            ...debt,
+            ...this.#withFreeze(debt, freeze),
             currentPaymentStatus: months[currentKey] ?? null,
             paymentStatusByMonth: months,
             paymentDatesByMonth: paymentDatesByMonth.get(debt.debtID) || {},
@@ -350,9 +391,10 @@ class DebtsController {
       if (!debtorId) return res.status(400).json({ error: 'Missing debtor.' });
       const debt = await this.#debts.viewDebt(debtorId, Number(req.params.id));
       if (!debt) return res.status(404).json({ error: 'Debt not found.' });
+      const freeze = await this.#spaylaterFreeze(debtorId);
       res.json({
         debt: {
-          ...debt,
+          ...this.#withFreeze(debt, freeze),
           latePreview: calculateLateCharge(debt),
           freeOption: freeOptionForDebt(debt),
         },
@@ -469,6 +511,11 @@ class DebtsController {
       if (debtType === 'BNPL') {
         const provider = provided('bnplType') ? String(req.body.bnplType) : current.bnplType || 'SPayLater';
         if (!isValidProvider(provider)) return res.status(400).json({ error: 'Please choose a valid BNPL provider.' });
+        // Switching another debt to SPayLater counts as adding SPayLater debt.
+        if (isFreezingProvider('BNPL', provider) && !isFreezingProvider(current.debtType, current.bnplType)) {
+          const freeze = await this.#spaylaterFreeze(debtorId);
+          if (freeze.frozen) return this.#frozenResponse(res, freeze);
+        }
         subtype = {
           type: 'BNPL',
           provider,
@@ -885,6 +932,7 @@ class DebtsController {
   router() {
     const router = express.Router();
     router.get('/debt-policies', this.policies);
+    router.get('/spaylater-status', this.spaylaterStatus);
     router.post('/debts', this.create);
     router.get('/debts', this.list);
     router.get('/debts/:id', this.show);
